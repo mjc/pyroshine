@@ -148,9 +148,16 @@ Commits are latched only once their DMA-BUF finished rendering
 ([buffer readiness](COMPOSITOR.md#buffer-readiness)), so direct export never
 hands the encoder a frame still queued behind a game's GPU work.
 
-Do not relax direct eligibility just because PyroWave has a scaler: compositor
-transforms include aspect fitting, offset, borders and sampling filters. Direct
-scaling needs an explicit transform contract and pixel comparisons.
+Direct export may bypass GLES composition for a scaled single-surface focus
+window only when the active encoder uses the conventional converter's centered
+aspect-fit path (`CaptureBackend::set_scaling_fit(true)` -> `InputConverter`
+`fit_viewport` with 2x2-supersampled bilinear sampling and black borders) and
+the scene matches that exact contract: `UpscaleScaler::Auto` (downscale) or
+`Fit`, `TextureFilter::Linear`, `global_scale == 1.0`, unit output scale, zero
+window/surface origin, uncropped buffer-sized surface view, and no visible
+cursor or overlays. PyroWave (which stretches to fill the negotiated extent),
+non-fit scalers (`Integer`, `Fill`, `Stretch`), nearest-neighbour filters and
+any layered or cropped scene stay composited.
 
 ## Encoding, caches and queue selection
 
@@ -222,16 +229,22 @@ The conversion submits to the dedicated compute family by default
 queue alongside a GPU-bound game; `graphics` remains available for A/B
 comparison. Pixelforge shares the input image concurrently with that family.
 The conversion writes into the encoder's current input slot
-(`Encoder::input_slot`) and ends with a CPU fence wait before the slot is
-submitted (`Encoder::submit(Frame::input(slot))`), and releases the source only
-after that wait. The wait is bounded at 5 s: a GPU that stops without reporting
-device loss stops the stream like device loss instead of hanging the encode
-thread, and the converter refuses further work because its submission is still
-pending. Pixelforge accepts timeline wait points on a submitted frame
-(`Frame::wait`), so the conversion could be chained to the encode on the GPU,
-but that needs the converter to signal a timeline semaphore and separate
-tracking of the source's release, for at most the fence round trip: about
-50 µs at 4K (`converter_timing`: 98 µs GPU, 151 µs wall).
+(`Encoder::input_slot`) and signals a Vulkan 1.2 timeline semaphore
+(`InputConverter::submit_convert`). On Vulkan Video, the encode submission
+chains directly onto that timeline point (`Frame::input(slot).wait(&[point])`)
+so VCN starts as soon as compute finishes on the GPU without a CPU fence
+round-trip in between; `InputConverter::finish_convert` then waits directly on
+that timeline semaphore value (bounded at 5 s, avoiding per-frame binary fence
+resets), samples GPU conversion timestamps 1-in-16, and releases the source
+DMA-BUF and
+transient imports immediately, keeping source buffer hold time unchanged. A GPU
+that stops without reporting device loss stops the stream like device loss
+instead of hanging the encode thread, and the converter refuses further work
+because its submission is still pending. VA-API and NVENC continue to wait for
+conversion completion before submitting. Pixelforge's readback thread recycles
+caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
+(`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
+on large compressed frames.
 
 Conventional encoding uses Pixelforge's asynchronous pipeline with two owned
 completion credits spanning submission, readback, packetization, queue residence
@@ -319,35 +332,25 @@ Under a GPU-bound game the PyroWave encode itself, not the transport, limits
 the rate: its work (about 0.6 ms at 4K) queues behind the game on the graphics
 queue for 7–15 ms, and the synchronous encode cannot take the next capture
 before it finishes. Overlapping the transport does not change that.
-PyroWave uses a lazily allocated, reusable CLOCK_MONOTONIC timerfd through Tokio
-AsyncFd for precise packet deadlines. A mutable send borrow enforces one wait
-per timer; cancellation and rearming cannot leak a prior frame's expiry. There
-is no spin loop or pacing thread. Timer initialization/wait failure falls back
-to Tokio's ordinary timer without failing startup. Unpaced conventional sends
-do not allocate or use this timer. GSO and per-datagram fallback share the same
-readiness retry and observed `WouldBlock` counters. An observed readiness wait
-or a chunk overrun moves the remaining pacing schedule forward; no overdue later
-chunks are released together. The maximum within-chunk burst is the
-payload-capped GSO cadence (also used without GSO).
+PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a chunk overrun moves the remaining pacing schedule forward; no overdue later chunks are released together. The maximum within-chunk burst is the payload-capped GSO cadence (also used without GSO).
 
-The PyroWave import cache checks DMA-BUF open-file identity and the full
-layout on every hit; a recycled numeric fd or reused compositor index is
-insufficient identity. Unused PyroWave imports expire. See
-[resource bounds](LONG_SESSION_PERFORMANCE.md#resource-lifetimes).
-
-The conventional pipeline caches nothing: it imports each frame's source and
-overlay layers for one conversion (about 15 µs), creates their views for that
-conversion, and destroys views and imports once its fence has signaled. A buffer that
-stays imported makes the device's later submissions, the video encode among
-them, wait under implicit synchronization for whatever the game is rendering
-into it. With a GPU-bound 4K game on an RX 9070 XT, keeping the game's
-swapchain imported held every HEVC 4K60 frame for the game's next frame:
-frame age 14 ms, against 5.8 ms importing per frame. The price is mapping each
-import into the GPU's address space at submission: about 0.3 ms per frame when
-the GPU has headroom (HEVC 4K60 4.5 → 4.8 ms, H.264 1080p60 2.0 → 2.5 ms); the
-conversion's own GPU time is unchanged.
-PyroWave runs on the graphics queue, where its frames queue behind the game's
-work whether or not imports stay alive, so it keeps its cache.
+Neither the conventional pipeline nor PyroWave caches DMA-BUF imports across
+frames: each imports the frame's source and overlay layers for one submission,
+creates their views for that submission, and destroys views and imports once its
+fence has signaled (see
+[resource bounds](LONG_SESSION_PERFORMANCE.md#resource-lifetimes)). A buffer
+that stays imported stays in the Vulkan device's submission BO list (for example
+RADV's device-wide `global_bo_list` when `bufferDeviceAddress` is enabled),
+making later submissions wait under implicit synchronization for whatever the
+game is rendering into the *other* swapchain buffers — and attaching the
+encoder's fence back onto those buffers. With a GPU-bound 4K game on an RX 9070
+XT, keeping the game's swapchain imported held every HEVC 4K60 frame for the
+game's next frame (frame age 14 ms vs 5.8 ms importing per frame), and on a
+dual-GPU host (RX 5700 XT rendering + Radeon 760M encoding PyroWave) keeping
+all four swapchain buffers imported stalled PyroWave submits for 11–14 ms on
+the rendering GPU's `sdma1` PRIME blit for the next frame while PyroWave itself
+took under 3 ms. The price of per-frame import is small (~15–100 µs CPU plus
+mapping at submission).
 
 `[stream.video] pyrowave_queue = "auto"` requests `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` (which Granite activates on async compute when the process holds `CAP_SYS_NICE` or root) and drops back to the normal-priority graphics queue if `HIGH` priority is not granted. Explicit `graphics`/`compute` modes support A/B measurement. Optional selection failure retains a graphics fallback. The logged value records both the requested and achieved priority.
 Measure real-game contention before drawing conclusions from cube benchmarks.
@@ -385,9 +388,28 @@ Conventional packetization of frames of 128 KiB or more runs inside
 a 1 MB encrypted 4K frame) does not delay other tasks queued on that runtime
 worker. Frames are still packetized one at a time in order.
 
-Reed–Solomon parity of a large block (every protected 4K PyroWave block) is
-split over the stream's own rayon pool of `video-fec-*` threads
-([`fec_threads`](CONFIGURATION.md#streamvideo)): by default a quarter of the
+The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
+256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
+the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
+needs these rows, so changing block sizes requires no matrix construction.
+
+On x86-64 with AVX-512F, AVX-512BW and GFNI, the packetizer groups up to
+four parity rows when a block has at least four rows and the shard data size
+is divisible by 128 bytes. Each group reads the input once and accumulates 128 bytes
+per row in registers, including the final one to three rows of an uneven
+block. Other block shapes and CPUs use fec-rs. Both paths exclude encryption
+prefixes and use the same field coefficients.
+
+The packetizer writes the data shards for the whole frame before computing
+parity. When multiple large blocks divide evenly among the workers and the
+last block fits the same stride, the pool processes disjoint blocks in one
+pass. Otherwise the packetizer processes each block in order and splits
+large blocks across workers by parity row. A single row group or a block
+with at most 1,000,000 bytes of work (`data_count × parity_count × shard_bytes`,
+excluding encryption prefixes) needs no separate pool dispatch.
+
+The stream's rayon pool of `video-fec-*` threads
+([`fec_threads`](CONFIGURATION.md#streamvideo)) defaults to a quarter of the
 host's hardware threads as `available_parallelism` reports them (CPU affinity
 and cgroup quotas included), at least one and at most four. The threads end
 with the stream. Rayon's global pool would use one thread per CPU, wake all of
@@ -514,9 +536,14 @@ it leads a priority-banded qdisc; video stays best effort there, as the default
 priomap would otherwise demote it.
 
 Packetization plans every FEC block first and writes into disjoint views of one
-zeroed contiguous frame allocation. Prefix bytes remain outside FEC; encryption
-runs in place after parity and metadata. Sending borrows that owned allocation
-through completion. Capacity pooling is deferred pending a measured benefit.
+pooled frame buffer. Each parity row overwrites its entire slot on the first
+input shard and accumulates the remaining contributions by XOR. Prefix bytes
+stay outside FEC. Encryption runs in place after parity and metadata. The
+sender holds the buffer through completion before it can return to the pool.
+The pool keeps up to four buffers of at most 4 MiB each. A smaller frame
+uses only its own byte range for transport and queue accounting. The rest
+stays initialized so the next larger frame can overwrite it directly.
+Frames above the size limit bypass the pool.
 
 `TransportCompletion` distinguishes successful kernel submission, failure,
 epoch discard and cancellation, separately from releasing a useful-work credit.

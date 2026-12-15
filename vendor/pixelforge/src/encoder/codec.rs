@@ -370,7 +370,7 @@ impl EncoderCommon {
         let rc_layers = [self.rate_control_layer(state).push(&mut codec_layer)];
         let mut rc_info = self.rate_control_info(state, &rc_layers);
 
-        reset_start_timestamp(self.device(), command_buffer, timestamp_query_pool);
+        reset_start_timestamp(&self.context, command_buffer, timestamp_query_pool);
 
         // Ash links pNext chains in place, so each command needs its own
         // extension structs. The first frame sets rate control with the
@@ -810,6 +810,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
     /// `ColorConverter::convert` target that avoids an intermediate copy).
     pub fn input_image(&self) -> vk::Image {
         self.common.pipeline.input_image()
+    }
+
+    /// The input image and optional per-plane storage views of the slot the
+    /// next frame takes.
+    pub fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
+        self.common.pipeline.input_slot_handles()
     }
 
     /// Take one frame from `input`, returning a future for the next packet

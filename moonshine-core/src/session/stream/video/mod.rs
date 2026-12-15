@@ -26,7 +26,7 @@ mod rtp_clock;
 pub use link_budget::PyroWavePacing;
 pub use pipeline::ConversionQueueMode;
 pub use pipeline::{EncoderBackend, EncoderPreference, EncoderTable};
-pub(crate) use pipeline::{convert, encode_caps, nvenc, vaapi};
+pub(crate) use pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use pyrowave::PyroWaveQueueMode;
 mod shard_batch;
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
@@ -361,15 +361,41 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// Transmit pacing for the intra-only PyroWave path; conventional
-	/// inter-frame codecs send immediately.
+	/// Transmit pacing for video frames.
+	///
+	/// PyroWave paces against capture timestamps across its bitrate window or
+	/// negotiated wired link burst share. Conventional inter-frame codecs
+	/// (H.264, HEVC, AV1) use bounded burst pacing starting at send time so
+	/// single-chunk frames go out immediately, normal P-frames finish in a few
+	/// milliseconds, and large P-frames / unprotected IDR frames do not
+	/// overflow the OS default `SO_SNDBUF` (~208 KiB) or burst at host NIC
+	/// line rate into slower downstream hops.
 	fn frame_pacing(&self) -> Option<FramePacing> {
-		(self.format.codec == VideoCodec::PyroWave).then(|| FramePacing {
-			bitrate_bps: u64::try_from(self.bitrate).unwrap_or(u64::MAX),
-			frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
-			link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
-			burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
-		})
+		let bitrate_bps = u64::try_from(self.bitrate).unwrap_or(u64::MAX);
+		if bitrate_bps == 0 {
+			return None;
+		}
+		let path_link = self.path_link_mbps();
+		let link_bps = link_budget::usable_link_bps(path_link);
+		if self.format.codec == VideoCodec::PyroWave {
+			Some(FramePacing {
+				bitrate_bps,
+				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
+				link_bps,
+				burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
+			})
+		} else {
+			Some(FramePacing {
+				bitrate_bps,
+				// Conventional VBR frames vary from 1-chunk P-frames to
+				// multi-megabyte IDRs and start pacing at send time; leaving
+				// `frame_interval` zero keeps `pacing_schedule` from compressing
+				// a large unprotected IDR back into a line-rate burst.
+				frame_interval: std::time::Duration::ZERO,
+				link_bps,
+				burst_bps: link_budget::conventional_burst_bps(bitrate_bps, path_link),
+			})
+		}
 	}
 
 	/// The slower of the known links between host and client, 0 when neither
@@ -540,6 +566,9 @@ pub(super) struct VideoReconfigureCommand {
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
+// Almost every message on this small bounded channel is `Batch(ShardBatch)`;
+// keep it unboxed so video frames avoid a per-frame heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum VideoPacketMessage {
 	Batch(ShardBatch),
 	Pause(tokio::sync::oneshot::Sender<()>),
@@ -552,10 +581,14 @@ pub(super) enum VideoPacketMessage {
 	},
 	/// An encoded frame for a browser's generation (see `session::browser`).
 	Encoded(crate::session::browser::EncodedFrame),
-	/// A live PyroWave bitrate, ordered before the first batch encoded with
-	/// it: frames are paced over their bytes at the bitrate they were encoded
-	/// for. The next `BeginEpoch` restores the negotiated rate.
-	PacingBitrate(u64),
+	/// A live bitrate update, ordered before the first batch encoded with it:
+	/// frames are paced over their bytes at the bitrate (and conventional burst
+	/// ceiling) they were encoded for. The next `BeginEpoch` restores the
+	/// negotiated rate.
+	PacingBitrate {
+		bitrate_bps: u64,
+		burst_bps: Option<u64>,
+	},
 }
 
 impl VideoStreamHandle {
@@ -866,7 +899,13 @@ fn spawn_handle_video_packets(
 	// client's PING. In particular, do not discard the only recovery frame of
 	// an idle desktop while its endpoint is still being discovered.
 	demand.set(false);
-	tokio::spawn(async move {
+	let handle = tokio::runtime::Handle::current();
+	let use_dedicated_thread = handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
+	let mut socket = socket;
+	if use_dedicated_thread {
+		socket.set_direct_pacing(true);
+	}
+	let run = async move {
 		// Declared first so it is released after the socket and channel below.
 		let _worker = worker;
 		let mut socket = socket;
@@ -970,9 +1009,12 @@ fn spawn_handle_video_packets(
 							}
 							delivery_changed = true;
 						},
-						Ok(Some(VideoPacketMessage::PacingBitrate(bitrate_bps))) => {
+						Ok(Some(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps })) => {
 							if let Some(pacing) = pacing.as_mut() {
 								pacing.bitrate_bps = bitrate_bps;
+								if let Some(burst_bps) = burst_bps {
+									pacing.burst_bps = burst_bps;
+								}
 							}
 						},
 						Ok(Some(VideoPacketMessage::Batch(mut batch))) => {
@@ -986,8 +1028,23 @@ fn spawn_handle_video_packets(
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown. A pause
 								// or a replaced authorization stops the remaining shards.
+								let pause_check = pause_rx.clone();
+								let mut auth_check = authorization.clone();
+								let auth_ok = auth_check.borrow_and_update().generation() == active_generation;
+								let stop_ref = &stop_session_manager;
 								let interrupted = {
-									let send = stop_session_manager.wrap_cancel(socket.send_batch(&mut batch, addr, pacing));
+									let send = stop_session_manager.wrap_cancel(socket.send_batch_interruptible(
+										&mut batch,
+										addr,
+										pacing,
+										move || {
+											!auth_ok
+												|| stop_ref.is_shutdown_triggered()
+												|| pause_check.has_changed().unwrap_or(false)
+												|| (auth_check.has_changed().unwrap_or(false)
+													&& auth_check.borrow().generation() != active_generation)
+										},
+									));
 									tokio::pin!(send);
 									loop {
 										tokio::select! {
@@ -1008,10 +1065,32 @@ fn spawn_handle_video_packets(
 										}
 									}
 								};
-								let Some(result) = interrupted else {
-									let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
-									transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-									continue;
+								let result = match interrupted {
+									None => {
+										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
+										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+										continue;
+									},
+									Some(Ok(None)) => {
+										if stop_session_manager.is_shutdown_triggered() {
+											let completion = batch.finish(shard_batch::CompletionDisposition::Cancelled);
+											transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+											break;
+										}
+										if pause_rx.has_changed().unwrap_or(false) {
+											pause_rx.borrow_and_update();
+											paused = true;
+											demand.set(false);
+											client_address = None;
+										} else if authorization.borrow_and_update().generation() != active_generation {
+											demand.set(false);
+										}
+										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
+										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+										continue;
+									},
+									Some(Ok(Some(send_stats))) => Ok(send_stats),
+									Some(Err(cancelled)) => Err(cancelled),
 								};
 								match result
 								{
@@ -1135,7 +1214,18 @@ fn spawn_handle_video_packets(
 		}
 
 		tracing::debug!("Video packet stream stopped.");
-	});
+	};
+	if use_dedicated_thread {
+		// Dedicated OS thread with direct `clock_nanosleep` pacing so ~2,000 Hz
+		// GSO pacing never churns Tokio's epoll reactor or worker pool.
+		let runtime = handle.clone();
+		std::thread::Builder::new()
+			.name("video-tx".to_string())
+			.spawn(move || runtime.block_on(run))
+			.expect("failed to start video-tx thread");
+	} else {
+		tokio::spawn(run);
+	}
 }
 
 /// The endpoint a batch may be sent to: only once started and not paused, only
@@ -2679,5 +2769,36 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392, false), 1392);
+	}
+
+	#[test]
+	fn conventional_frame_pacing_bounds_burst_rate_without_slot_compression() {
+		let mut hevc = valid_context();
+		hevc.format =
+			NegotiatedVideoFormat::sdr(VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Ten, ColorRange::Full);
+		hevc.bitrate = 111_904_000;
+		hevc.fps = 60;
+		hevc.link_mbps = 2_500;
+		let pacing = hevc.frame_pacing().expect("HEVC must be burst-paced");
+		assert_eq!(pacing.bitrate_bps, 111_904_000);
+		assert_eq!(pacing.frame_interval, std::time::Duration::ZERO);
+		assert_eq!(pacing.burst_bps, 111_904_000 * 4);
+		assert_eq!(pacing.link_bps, link_budget::usable_link_bps(2_500));
+
+		// On a 1 GbE link, high-bitrate conventional streams stay within the 80% burst share.
+		let mut high_1g = hevc.clone();
+		high_1g.bitrate = 250_000_000;
+		high_1g.link_mbps = 1_000;
+		let pacing_1g = high_1g.frame_pacing().unwrap();
+		assert_eq!(pacing_1g.burst_bps, 800_000_000);
+		assert_eq!(pacing_1g.link_bps, link_budget::usable_link_bps(1_000));
+
+		// PyroWave keeps its frame-interval and link/bitrate pacing contract.
+		let mut pw = hevc;
+		pw.format.codec = VideoCodec::PyroWave;
+		pw.pacing_link_mbps = 0;
+		let pw_pacing = pw.frame_pacing().unwrap();
+		assert_eq!(pw_pacing.frame_interval, std::time::Duration::from_secs(1) / 60);
+		assert_eq!(pw_pacing.burst_bps, 0);
 	}
 }

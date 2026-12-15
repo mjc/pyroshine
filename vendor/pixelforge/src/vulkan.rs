@@ -1015,6 +1015,7 @@ struct VideoContextInner {
     has_push_descriptor: bool,
     has_video_encode_rgb_conversion: bool,
     has_unified_image_layouts: bool,
+    has_host_query_reset: bool,
     /// What the device reports for PyroWave, if it was enabled.
     #[cfg(feature = "pyrowave")]
     pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
@@ -1171,6 +1172,14 @@ impl VideoContext {
     /// the same device and driver identity.
     pub fn has_queue_family_foreign(&self) -> bool {
         self.inner.external.foreign_queue
+    }
+
+    /// Whether host query-pool resets were enabled for this device.
+    ///
+    /// Adopted devices report false because Pixelforge cannot know which
+    /// Vulkan 1.2 features the caller enabled at device creation.
+    pub fn has_host_query_reset(&self) -> bool {
+        self.inner.has_host_query_reset
     }
 
     /// Wait on the CPU until `point` is reached.
@@ -1849,12 +1858,48 @@ impl VideoContext {
             unique_families.push(graphics_queue_family);
         }
 
-        let queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
+        let has_global_priority_khr = selected_device_exts
+            .as_ref()
+            .is_some_and(|exts| has_extension(exts, ash::khr::global_priority::NAME));
+        let has_global_priority_ext = !has_global_priority_khr
+            && selected_device_exts
+                .as_ref()
+                .is_some_and(|exts| has_extension(exts, ash::ext::global_priority::NAME));
+        let has_global_priority = has_global_priority_khr || has_global_priority_ext;
+
+        let mut high_priority_infos: Vec<vk::DeviceQueueGlobalPriorityCreateInfoKHR> =
+            unique_families
+                .iter()
+                .map(|_| {
+                    vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                        .global_priority(vk::QueueGlobalPriorityKHR::HIGH)
+                })
+                .collect();
+
+        let medium_queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
             .iter()
             .map(|&family| {
                 vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(family)
                     .queue_priorities(&queue_priorities)
+            })
+            .collect();
+
+        let high_queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
+            .iter()
+            .zip(high_priority_infos.iter_mut())
+            .map(|(&family, priority_info)| {
+                let info = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&queue_priorities);
+                if has_global_priority
+                    && (family == compute_queue_family
+                        || video_encode_queue_family == Some(family))
+                {
+                    info.push(priority_info)
+                } else {
+                    info
+                }
             })
             .collect();
 
@@ -2000,6 +2045,16 @@ impl VideoContext {
         let mut timeline_features =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
 
+        let mut supported_host_query_reset = vk::PhysicalDeviceHostQueryResetFeatures::default();
+        let mut host_query_reset_query =
+            vk::PhysicalDeviceFeatures2::default().push(&mut supported_host_query_reset);
+        unsafe {
+            instance.get_physical_device_features2(physical_device, &mut host_query_reset_query);
+        }
+        let has_host_query_reset = supported_host_query_reset.host_query_reset != 0;
+        let mut host_query_reset_features =
+            vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
+
         // Enable sampler YCbCr conversion feature (required for YUV image views with SAMPLED flag).
         let mut supported_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
         let mut ycbcr_query = vk::PhysicalDeviceFeatures2::default().push(&mut supported_ycbcr);
@@ -2024,6 +2079,11 @@ impl VideoContext {
             // Add the 2-plane 444 formats extension.
             push_ext(ash::ext::ycbcr_2plane_444_formats::NAME.as_ptr());
         }
+        if has_global_priority_khr {
+            push_ext(ash::khr::global_priority::NAME.as_ptr());
+        } else if has_global_priority_ext {
+            push_ext(ash::ext::global_priority::NAME.as_ptr());
+        }
 
         // Enable AV1 video encode feature only if AV1 is supported.
         // Only include AV1 features in the pNext chain when AV1 is actually supported,
@@ -2038,11 +2098,20 @@ impl VideoContext {
             debug!("  - {}", ext_name.to_string_lossy());
         }
 
+        let initial_queues = if has_global_priority {
+            &high_queue_create_infos
+        } else {
+            &medium_queue_create_infos
+        };
         let mut device_create_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_create_infos)
+            .queue_create_infos(initial_queues)
             .enabled_extension_names(&extension_names)
             .push(&mut sync2_features)
             .push(&mut timeline_features);
+
+        if has_host_query_reset {
+            device_create_info = device_create_info.push(&mut host_query_reset_features);
+        }
 
         #[cfg(feature = "pyrowave")]
         let core_features =
@@ -2076,8 +2145,36 @@ impl VideoContext {
             device_create_info = device_create_info.push(&mut ycbcr_2plane_444_features);
         }
 
-        let device = unsafe { instance.create_device(physical_device, &device_create_info, None) }
-            .map_err(PixelForgeError::vk("vkCreateDevice"))?;
+        let (device, granted_priority) = match unsafe {
+            instance.create_device(physical_device, &device_create_info, None)
+        } {
+            Ok(device) => (
+                device,
+                if has_global_priority {
+                    vk::QueueGlobalPriorityKHR::HIGH
+                } else {
+                    vk::QueueGlobalPriorityKHR::MEDIUM
+                },
+            ),
+            Err(err) if has_global_priority => {
+                debug!(
+                    ?err,
+                    "VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR unavailable on compute/encode queues; falling back to MEDIUM"
+                );
+                let fallback_info = device_create_info.queue_create_infos(&medium_queue_create_infos);
+                let device = unsafe {
+                    instance.create_device(physical_device, &fallback_info, None)
+                }
+                .map_err(PixelForgeError::vk("vkCreateDevice"))?;
+                (device, vk::QueueGlobalPriorityKHR::MEDIUM)
+            }
+            Err(err) => return Err(PixelForgeError::vk("vkCreateDevice")(err)),
+        };
+        info!(
+            global_priority = ?granted_priority,
+            global_priority_supported = has_global_priority,
+            "Created Vulkan device queues"
+        );
 
         // Get queues.
         let video_encode_queue =
@@ -2133,6 +2230,7 @@ impl VideoContext {
                 has_push_descriptor,
                 has_video_encode_rgb_conversion: has_rgb_conversion,
                 has_unified_image_layouts: has_unified_layouts,
+                has_host_query_reset,
                 #[cfg(feature = "pyrowave")]
                 pyrowave: selected_pyrowave,
                 external,

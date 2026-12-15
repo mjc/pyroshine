@@ -3,7 +3,7 @@ mod dyn_buffer;
 mod record;
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time;
@@ -32,6 +32,9 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 /// and lifecycle commands get a turn. The client is rescheduled explicitly
 /// because its edge-triggered readiness does not fire again for unread data.
 const READ_BUDGET: usize = 256 * 1024;
+/// Reusable socket read buffer size. Avoids zero-filling `client.incoming` on
+/// every `read()` (including trailing `WouldBlock` polls).
+const READ_SCRATCH_SIZE: usize = 16 * 1024;
 
 /// Whether a read error means the client went away rather than misbehaved.
 fn ends_stream(error: &std::io::Error) -> bool {
@@ -145,6 +148,8 @@ struct Client {
 	props: Option<pulse::Props>,
 	incoming: BytesMut,
 	outgoing: BytesMut,
+	/// Reusable serialization scratch buffer for `commands::write_reply`.
+	reply_scratch: Vec<u8>,
 	writable_registered: bool,
 	playback_streams: BTreeMap<u32, PlaybackStream>,
 	record_streams: BTreeMap<u32, record::RecordStream>,
@@ -224,9 +229,15 @@ pub(crate) struct PulseServer {
 	clock: super::interval_timer::IntervalTimer,
 	clock_rate_hz: u32,
 
-	frame_tx: crossbeam_channel::Sender<AudioFrame>,
+	frame_tx: super::AudioFrameSender,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
+	/// Reusable scratch buffer used to drain playback streams while no client
+	/// wants encoded audio (`!demand.wanted()`), avoiding waking `audio-encode`.
+	discard_buf: Vec<f32>,
+	demand: crate::session::stream::MediaDemand,
+	/// Reusable scratch list of client tokens flushed each audio clock tick.
+	flush_tokens: Vec<mio::Token>,
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
@@ -237,6 +248,34 @@ pub(crate) struct PulseServer {
 	microphone_tick: Vec<f32>,
 
 	epoch: time::Instant,
+}
+
+/// Serialize a PulseAudio `Command::Request` directly into `outgoing` via a
+/// stack buffer instead of `pulse::write_command_message`'s `Cursor<Vec<u8>>`,
+/// eliminating per-tick `malloc`/`realloc`/`free` churn at 200 Hz.
+fn write_request_message(
+	outgoing: &mut BytesMut,
+	channel: u32,
+	length: u32,
+	protocol_version: u16,
+) -> Result<(), pulse::ProtocolError> {
+	let mut payload = [0u8; 64];
+	let mut cursor = Cursor::new(&mut payload[..]);
+	pulse::Command::Request(pulse::Request { channel, length }).write_tag_prefixed(
+		u32::MAX,
+		&mut cursor,
+		protocol_version,
+	)?;
+	let payload_len = cursor.position() as usize;
+	let desc = pulse::Descriptor {
+		length: payload_len as u32,
+		channel: u32::MAX,
+		offset: 0,
+		flags: pulse::DescriptorFlags::empty(),
+	};
+	pulse::write_descriptor(&mut ClientWriter(outgoing), &desc)?;
+	outgoing.extend_from_slice(&payload[..payload_len]);
+	Ok(())
 }
 
 /// Mirrors `pa_memblockq_pop_missing`.
@@ -309,11 +348,12 @@ impl PulseServer {
 		_socket_path: PathBuf,
 		channels: u8,
 		packet_duration_ms: u32,
-		frame_tx: crossbeam_channel::Sender<AudioFrame>,
+		frame_tx: super::AudioFrameSender,
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
 		generation: u64,
+		demand: crate::session::stream::MediaDemand,
 		microphone: Option<MicrophoneFeed>,
 		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	) -> Result<(), Error> {
@@ -403,6 +443,9 @@ impl PulseServer {
 			frame_tx,
 			frame_recycle_rx,
 			spare_frame: None,
+			discard_buf: Vec::new(),
+			demand,
+			flush_tokens: Vec::new(),
 			clients: BTreeMap::new(),
 			server_state: ServerState {
 				server_info,
@@ -540,6 +583,7 @@ impl PulseServer {
 								props: None,
 								incoming: BytesMut::new(),
 								outgoing: BytesMut::new(),
+								reply_scratch: Vec::new(),
 								writable_registered: false,
 								playback_streams: BTreeMap::new(),
 								record_streams: BTreeMap::new(),
@@ -694,7 +738,7 @@ impl PulseServer {
 				// Handle every complete request already buffered.
 				loop {
 					if client.incoming.len() < pulse::DESCRIPTOR_SIZE {
-						read_size = 8192;
+						read_size = READ_SCRATCH_SIZE;
 						break;
 					}
 
@@ -706,29 +750,34 @@ impl PulseServer {
 						return Err(format!("payload too large: {} bytes", desc.length).into());
 					}
 
-					if client.incoming.len() < (desc.length as usize + pulse::DESCRIPTOR_SIZE) {
-						read_size = desc.length as usize + pulse::DESCRIPTOR_SIZE - client.incoming.len();
+					let frame_len = pulse::DESCRIPTOR_SIZE + desc.length as usize;
+					if client.incoming.len() < frame_len {
+						read_size = frame_len - client.incoming.len();
 						break;
 					}
 
-					let _desc_bytes = client.incoming.split_to(pulse::DESCRIPTOR_SIZE);
-					let payload = client.incoming.split_to(desc.length as usize).freeze();
-
+					// Borrow the framed payload in place and `advance()` instead of
+					// `split_to().freeze()` so `client.incoming` stays uniquely owned
+					// and reuses its backing allocation without reallocating.
 					if desc.channel == u32::MAX {
-						let (seq, cmd) =
-							match pulse::Command::read_tag_prefixed(&mut Cursor::new(payload), client.protocol_version)
-							{
-								Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
-									tracing::warn!("Unimplemented PA command: {:?}", cmd);
-									pulse::write_error(
-										&mut ClientWriter(&mut client.outgoing),
-										seq,
-										&pulse::PulseError::NotImplemented,
-									)?;
-									continue;
-								},
-								v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
-							};
+						let parsed = pulse::Command::read_tag_prefixed(
+							&mut Cursor::new(&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len]),
+							client.protocol_version,
+						);
+						client.incoming.advance(frame_len);
+
+						let (seq, cmd) = match parsed {
+							Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
+								tracing::warn!("Unimplemented PA command: {:?}", cmd);
+								pulse::write_error(
+									&mut ClientWriter(&mut client.outgoing),
+									seq,
+									&pulse::PulseError::NotImplemented,
+								)?;
+								continue;
+							},
+							v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
+						};
 
 						match commands::handle_command(client, &mut self.server_state, seq, cmd) {
 							Ok(()) => (),
@@ -742,7 +791,15 @@ impl PulseServer {
 							},
 						}
 					} else {
-						commands::handle_stream_write(client, desc, &payload)?;
+						let write_result = commands::handle_stream_write(
+							&mut client.playback_streams,
+							&mut client.outgoing,
+							client.protocol_version,
+							desc,
+							&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len],
+						);
+						client.incoming.advance(frame_len);
+						write_result?;
 					}
 
 					// Replies a client does not read are bounded while it is being
@@ -759,27 +816,33 @@ impl PulseServer {
 				if budget == 0 {
 					return Ok(Received::Budget);
 				}
-				let size = read_size.min(budget);
-				let off = client.incoming.len();
-				client.incoming.resize(off + size, 0);
-				let n = match client.socket.read(&mut client.incoming[off..]) {
-					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						client.incoming.truncate(off);
-						return Ok(Received::Drained);
+				let size = read_size.min(budget).min(READ_SCRATCH_SIZE);
+				if client.incoming.is_empty() {
+					// Reclaim any leading advanced prefix before reserving so
+					// the backing buffer is reused without shifting or growing.
+					client.incoming.clear();
+				}
+				client.incoming.reserve(size);
+				let old_len = client.incoming.len();
+				let spare = &mut client.incoming.spare_capacity_mut()[..size];
+				let n = match rustix::io::read(&client.socket, spare) {
+					Ok((init, _)) => init.len(),
+					Err(errno) => {
+						let e = std::io::Error::from(errno);
+						if e.kind() == std::io::ErrorKind::WouldBlock {
+							return Ok(Received::Drained);
+						}
+						if e.kind() == std::io::ErrorKind::Interrupted {
+							continue;
+						}
+						// The peer closed with unread replies queued: an ordinary
+						// disconnect, ended like EOF rather than reported as an error.
+						if ends_stream(&e) {
+							return Ok(Received::Closed);
+						}
+						return Err(format!("recv error: {e}").into());
 					},
-					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-						client.incoming.truncate(off);
-						continue;
-					},
-					// The peer closed with unread replies queued: an ordinary
-					// disconnect, ended like EOF rather than reported as an error.
-					Err(e) if ends_stream(&e) => {
-						client.incoming.truncate(off);
-						return Ok(Received::Closed);
-					},
-					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
-				client.incoming.truncate(off + n);
 				if n == 0 {
 					if !client.incoming.is_empty() {
 						tracing::debug!(
@@ -789,6 +852,9 @@ impl PulseServer {
 					}
 					return Ok(Received::Closed);
 				}
+				// SAFETY: `rustix::io::read` initialized the first `n` bytes of
+				// `spare` (`n <= size <= spare_capacity_mut().len()`).
+				unsafe { client.incoming.set_len(old_len + n) };
 				budget -= n;
 			}
 		})();
@@ -855,30 +921,44 @@ impl PulseServer {
 		let capture_ts = self.epoch.elapsed().as_millis() as u64;
 		let channels = self.server_state.capture_channels as u32;
 		let num_frames = CAPTURE_SAMPLE_RATE / self.clock_rate_hz;
-		let encode_len = num_frames * channels;
+		let encode_len = (num_frames * channels) as usize;
+		let demand_wanted = self.demand.wanted();
 
-		let mut frame = match self.frame_recycle_rx.try_recv() {
-			Ok(mut frame) => {
-				frame.buf.resize(encode_len as usize, 0.0);
-				frame.buf.fill(0.0);
-				frame
-			},
-			Err(crossbeam_channel::TryRecvError::Empty) => {
-				if let Some(mut frame) = self.spare_frame.take() {
-					frame.buf.resize(encode_len as usize, 0.0);
+		let mut frame = if demand_wanted {
+			let frame = match self.frame_recycle_rx.try_recv() {
+				Ok(mut frame) => {
+					frame.buf.resize(encode_len, 0.0);
 					frame.buf.fill(0.0);
 					frame
-				} else {
-					// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
-					// deadlocking the encoder which is blocked on frame_rx.recv().
-					AudioFrame {
-						buf: vec![0.0; encode_len as usize],
-						generation: self.generation,
-						capture_ts_ms: 0,
+				},
+				Err(crossbeam_channel::TryRecvError::Empty) => {
+					if let Some(mut frame) = self.spare_frame.take() {
+						frame.buf.resize(encode_len, 0.0);
+						frame.buf.fill(0.0);
+						frame
+					} else {
+						// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
+						// deadlocking the encoder which is blocked on frame_rx.recv().
+						AudioFrame {
+							buf: vec![0.0; encode_len],
+							generation: self.generation,
+							capture_ts_ms: 0,
+						}
 					}
-				}
-			},
-			Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+				},
+				Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+			};
+			Some(frame)
+		} else {
+			if self.discard_buf.len() != encode_len {
+				self.discard_buf.resize(encode_len, 0.0);
+			}
+			self.discard_buf.fill(0.0);
+			None
+		};
+		let mix_buf: &mut [f32] = match frame.as_mut() {
+			Some(frame) => &mut frame.buf,
+			None => &mut self.discard_buf,
 		};
 
 		for client in self.clients.values_mut() {
@@ -897,7 +977,7 @@ impl PulseServer {
 					let draining = !stream.drains.is_empty();
 					let drained = stream
 						.buffer
-						.drain_and_mix(num_frames as usize, &mut frame.buf, volume, draining);
+						.drain_and_mix(num_frames as usize, mix_buf, volume, draining);
 
 					if !drained {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
@@ -957,15 +1037,7 @@ impl PulseServer {
 					let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
 					let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf);
 					if req > 0 {
-						pulse::write_command_message(
-							&mut ClientWriter(&mut client.outgoing),
-							u32::MAX,
-							&pulse::Command::Request(pulse::Request {
-								channel: *id,
-								length: req as u32,
-							}),
-							client.protocol_version,
-						)?;
+						write_request_message(&mut client.outgoing, *id, req as u32, client.protocol_version)?;
 					}
 				}
 			}
@@ -973,33 +1045,43 @@ impl PulseServer {
 
 		self.record_tick(num_frames as usize)?;
 
-		// Flush pending output for all clients. WouldBlock is handled gracefully
-		// (buffered + WRITABLE interest); a stuck client is dropped, never the
-		// whole server.
-		let tokens: Vec<mio::Token> = self.clients.keys().copied().collect();
-		for token in tokens {
+		// Flush pending output only for clients that actually queued replies.
+		// WouldBlock is handled gracefully (buffered + WRITABLE interest); a
+		// stuck client is dropped, never the whole server.
+		let mut tokens = std::mem::take(&mut self.flush_tokens);
+		tokens.clear();
+		tokens.extend(
+			self.clients
+				.iter()
+				.filter(|(_, client)| !client.outgoing.is_empty())
+				.map(|(&token, _)| token),
+		);
+		for &token in &tokens {
 			self.flush_client(token);
 		}
+		self.flush_tokens = tokens;
 
-		// Apply sink-level volume.
-		if self.server_state.sink_muted {
-			frame.buf.fill(0.0);
-		} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
-			let vol = &self.server_state.sink_volume;
-			for (i, sample) in frame.buf.iter_mut().enumerate() {
-				*sample *= vol[i % vol.len()];
+		if let Some(mut frame) = frame {
+			// Apply sink-level volume.
+			if self.server_state.sink_muted {
+				frame.buf.fill(0.0);
+			} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
+				let vol = &self.server_state.sink_volume;
+				for (i, sample) in frame.buf.iter_mut().enumerate() {
+					*sample *= vol[i % vol.len()];
+				}
 			}
-		}
 
-		frame.capture_ts_ms = capture_ts;
-		frame.generation = self.generation;
-		match self.frame_tx.try_send(frame) {
-			Ok(()) => {},
-			Err(crossbeam_channel::TrySendError::Full(frame)) => {
-				// Encoder is behind; stash the frame so we don't lose the allocation.
-				self.spare_frame = Some(frame);
-			},
-			Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+			frame.capture_ts_ms = capture_ts;
+			frame.generation = self.generation;
+			match self.frame_tx.try_send(frame) {
+				Ok(()) => {},
+				Err(crossbeam_channel::TrySendError::Full(frame)) => {
+					// Encoder is behind; stash the frame so we don't lose the allocation.
+					self.spare_frame = Some(frame);
+				},
+				Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+			}
 		}
 
 		Ok(())
@@ -1044,7 +1126,7 @@ mod epoch_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
 		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
 		let (commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1058,6 +1140,7 @@ mod epoch_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			None,
 			Default::default(),
 		)
@@ -1111,6 +1194,49 @@ mod epoch_tests {
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		stop.wait_shutdown_complete().await;
 	}
+
+	#[tokio::test]
+	async fn pulse_skips_encoder_frames_when_media_demand_is_off() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("native");
+		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
+		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
+		let (_commands, command_rx) = crossbeam_channel::unbounded();
+		let stop = ShutdownManager::new();
+		let demand = crate::session::stream::MediaDemand::new();
+		demand.set(false);
+		PulseServer::spawn(
+			listener,
+			path,
+			2,
+			5,
+			frame_tx,
+			recycle_rx,
+			stop.clone(),
+			command_rx,
+			1,
+			demand.clone(),
+			None,
+			Default::default(),
+		)
+		.unwrap();
+		// Several 5 ms ticks pass with demand off: nothing should be pushed to the encoder.
+		let rx = frame_rx.clone();
+		let skipped = tokio::task::spawn_blocking(move || rx.recv_timeout(time::Duration::from_millis(35)))
+			.await
+			.unwrap();
+		assert!(matches!(skipped, Err(crossbeam_channel::RecvTimeoutError::Timeout)));
+		// Turning demand back on immediately resumes encoder frame delivery.
+		demand.set(true);
+		let frame = tokio::task::spawn_blocking(move || frame_rx.recv_timeout(time::Duration::from_secs(1)))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.buf.len(), 48 * 5 * 2);
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
 }
 
 /// Review 2026-10-05 STAB-006: a client's end of stream and a client that never
@@ -1125,7 +1251,7 @@ mod receive_tests {
 	struct Server {
 		_dir: tempfile::TempDir,
 		path: PathBuf,
-		frames: crossbeam_channel::Receiver<AudioFrame>,
+		frames: super::super::AudioFrameReceiver,
 		_recycle: crossbeam_channel::Sender<AudioFrame>,
 		commands: crossbeam_channel::Sender<PulseReconfigure>,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -1137,7 +1263,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -1151,6 +1277,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -1514,7 +1641,7 @@ mod receive_tests {
 			}
 		});
 
-		let audible = |generation: u64, frames: crossbeam_channel::Receiver<AudioFrame>| {
+		let audible = |generation: u64, frames: super::super::AudioFrameReceiver| {
 			let deadline = time::Instant::now() + time::Duration::from_secs(1);
 			while let Some(left) = deadline.checked_duration_since(time::Instant::now()) {
 				match frames.recv_timeout(left) {
@@ -1855,7 +1982,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (_commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -1869,6 +1996,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -1984,7 +2112,7 @@ mod receive_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frames) = crossbeam_channel::bounded(3);
+		let (frame_tx, frames) = super::super::audio_frame_channel(3);
 		let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 		let (_commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1999,6 +2127,7 @@ mod receive_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			Some(feed.clone()),
 			Default::default(),
 		)
@@ -2166,5 +2295,24 @@ mod receive_tests {
 
 		assert!(server.stop().await, "stop after the clients");
 		drain.join().unwrap();
+	}
+
+	#[test]
+	fn write_request_message_matches_reference() {
+		for version in [16u16, 26, 30, pulse::MAX_VERSION] {
+			for (channel, length) in [(0u32, 1920u32), (1, 3840), (7, 65536)] {
+				let mut expected = BytesMut::new();
+				pulse::write_command_message(
+					&mut ClientWriter(&mut expected),
+					u32::MAX,
+					&pulse::Command::Request(pulse::Request { channel, length }),
+					version,
+				)
+				.unwrap();
+				let mut actual = BytesMut::new();
+				write_request_message(&mut actual, channel, length, version).unwrap();
+				assert_eq!(actual, expected, "version={version} channel={channel} length={length}");
+			}
+		}
 	}
 }

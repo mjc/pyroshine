@@ -30,6 +30,7 @@ use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
+use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{Capability, GlesRenderer};
@@ -322,6 +323,9 @@ pub(crate) struct Compositor {
 pub(crate) struct LaunchedCompositor {
 	ready: CompositorReady,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
+	/// Whether the active encoder aspect-fits scaled sources (`InputConverter`),
+	/// rather than stretching them (PyroWave).
+	scaling_fit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	/// The applied output mode, with the effective (not requested) HDR state.
 	mode: OutputMode,
 }
@@ -406,6 +410,8 @@ impl Compositor {
 		// `start_capture_thread`. Session completion then also implies the
 		// compositor state (buffer pools, client buffers, Xwayland) is gone.
 		let capture_context = frame_tx.context_hold();
+		let scaling_fit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let thread_scaling_fit = scaling_fit.clone();
 		let thread_stop = stop.clone();
 		let ready = crate::session::capture::start_capture_thread(
 			"compositor",
@@ -419,8 +425,16 @@ impl Compositor {
 					ready_tx,
 					foreground_tx,
 				};
-				run_compositor(config, context, outputs, input_rx, reconfigure_rx, thread_stop)
-					.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
+				run_compositor(
+					config,
+					context,
+					outputs,
+					input_rx,
+					reconfigure_rx,
+					thread_scaling_fit,
+					thread_stop,
+				)
+				.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
 			},
 		)?;
 
@@ -432,6 +446,7 @@ impl Compositor {
 		Ok(LaunchedCompositor {
 			ready,
 			reconfigure_tx,
+			scaling_fit,
 			mode,
 		})
 	}
@@ -440,6 +455,10 @@ impl Compositor {
 impl LaunchedCompositor {
 	pub fn ready(&self) -> &CompositorReady {
 		&self.ready
+	}
+
+	pub(crate) fn set_scaling_fit(&self, fit: bool) {
+		self.scaling_fit.store(fit, std::sync::atomic::Ordering::Release);
 	}
 	/// Apply `mode` to the live output and return the effective HDR state.
 	///
@@ -471,6 +490,7 @@ fn run_compositor(
 	outputs: CompositorOutputs,
 	input_rx: calloop::channel::Channel<CaptureInputEvent>,
 	reconfigure_rx: calloop::channel::Channel<CompositorReconfigure>,
+	scaling_fit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	let CompositorOutputs {
@@ -515,7 +535,13 @@ fn run_compositor(
 		GbmDevice::new(render_fd_egl).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
 	let egl_display =
 		unsafe { EGLDisplay::new(gbm_device_egl) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
-	let egl_context = EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?;
+	let egl_context = match EGLContext::new_with_priority(&egl_display, ContextPriority::High) {
+		Ok(context) => context,
+		Err(err) => {
+			tracing::debug!("High-priority EGL context unavailable ({err}); falling back to default priority");
+			EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?
+		},
+	};
 
 	// Use all supported capabilities except per-texture Fencing.
 	// Moonshine renders with a single non-shared EGL context and the
@@ -684,6 +710,7 @@ fn run_compositor(
 		context.log_stats,
 	)?;
 	state.detached_frame_rate = config.detached_frame_rate;
+	state.encoder_scaling_fit = scaling_fit;
 
 	// Insert the Wayland display as a calloop event source so client
 	// messages (including XWayland's protocol handshake) are dispatched
@@ -985,6 +1012,7 @@ mod reconfigure_tests {
 				},
 			},
 			reconfigure_tx,
+			scaling_fit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			mode,
 		};
 		// A codec/bitrate/chroma-only reconnect keeps the output untouched.
@@ -2029,14 +2057,14 @@ mod xwayland_tests {
 			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
 			(reply.root_x, reply.root_y)
 		};
-		let move_to = |x: i16, y: i16| {
+		let move_to = |x: i16, y: i16, (screen_width, screen_height)| {
 			handles
 				.input
 				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
 					x,
 					y,
-					screen_width: WIDTH as i16,
-					screen_height: HEIGHT as i16,
+					screen_width,
+					screen_height,
 				})
 				.unwrap();
 		};
@@ -2045,9 +2073,10 @@ mod xwayland_tests {
 		// committed buffer, which lands after its resize. A move sent in
 		// between is mapped by the previous size and not mapped again, so
 		// moves are resent until they land; a wrong transform never lands.
-		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+		let stream = (WIDTH as i16, HEIGHT as i16);
+		let moves_to = |screen, output: (i16, i16), scene: (i16, i16)| {
 			wait_until(|| {
-				move_to(output.0, output.1);
+				move_to(output.0, output.1, screen);
 				pointer() == scene
 			})
 		};
@@ -2076,12 +2105,12 @@ mod xwayland_tests {
 		std::thread::sleep(std::time::Duration::from_millis(200));
 		assert_eq!(size(game), (2560, 1440), "the game was resized after focus settled");
 		assert!(
-			moves_to((640, 360), (1280, 720)),
+			moves_to(stream, (640, 360), (1280, 720)),
 			"output (640, 360) maps to {:?}, not the game's center (1280, 720)",
 			pointer()
 		);
 		assert!(
-			moves_to((1270, 710), (2540, 1420)),
+			moves_to(stream, (1270, 710), (2540, 1420)),
 			"output (1270, 710) maps to {:?}, not (2540, 1420) near the game's corner",
 			pointer()
 		);
@@ -2117,7 +2146,7 @@ mod xwayland_tests {
 			size(root)
 		);
 		assert!(
-			moves_to((1270, 710), (1270, 710)),
+			moves_to(stream, (1270, 710), (1270, 710)),
 			"input stayed scaled: {:?}",
 			pointer()
 		);
@@ -2175,10 +2204,12 @@ mod xwayland_tests {
 			size(game)
 		);
 		assert!(
-			moves_to((1270, 710), (1270, 710)),
+			moves_to((1920, 1080), (1270, 710), (1270, 710)),
 			"input stayed scaled at the game's resolution: {:?}",
 			pointer()
 		);
+		// A client still reporting 720p coordinates should be normalized once.
+		assert!(moves_to(stream, (640, 360), (960, 540)));
 		reconfigure(&mut launched, 1280, 720);
 		assert!(
 			wait_until(|| size(root) == (WIDTH, HEIGHT) && size(game) == (WIDTH, HEIGHT)),

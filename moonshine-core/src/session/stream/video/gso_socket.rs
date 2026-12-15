@@ -1,12 +1,14 @@
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
-use tokio::io::Interest;
+#[cfg(test)]
 use tokio::net::UdpSocket;
 
 use super::pacing_timer::PacingTimer;
 use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
+use crate::session::stream::ReadableUdpSocket;
 
 /// Maximum payload of one UDP datagram (65535 minus IPv4/UDP headers).
 pub(super) const MAX_UDP_PAYLOAD: usize = 65507;
@@ -20,16 +22,21 @@ const MAX_PACING_SEGMENTS: usize = 64;
 /// sendmsg rate (≈11k/s at 2 Gb/s), which pacing already spreads.
 const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
 
-/// Keep the uncontended raw-send path, but let Tokio observe every failed
-/// retry. Quinn uses sendmsg directly and cannot clear Tokio's cached readiness.
+/// Keep the uncontended raw-send path without keeping `EPOLLOUT` registered on
+/// Tokio's reactor. On the rare `WouldBlock`, dedicated `video-tx` threads wait
+/// directly in `poll(POLLOUT)` (checking `should_stop` every millisecond), while
+/// async callers register a temporary `WRITABLE` interest for the stall only.
 /// Time spent waiting for room in the send buffer is added to `waited`; the
-/// uncontended path reads no clock.
+/// uncontended path reads no clock. Returns `None` if `should_stop` interrupts
+/// a direct wait.
 async fn send_with_readiness(
-	socket: &UdpSocket,
+	socket: &ReadableUdpSocket,
+	direct_pacing: bool,
+	should_stop: &mut impl FnMut() -> bool,
 	would_block_events: &mut u32,
 	waited: &mut Duration,
 	mut send: impl FnMut() -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> Option<std::io::Result<()>> {
 	let mut send = || {
 		let result = send();
 		if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
@@ -39,14 +46,59 @@ async fn send_with_readiness(
 	};
 	match send() {
 		Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-			// The closure must use raw I/O only. On another WouldBlock,
-			// async_io clears readiness before awaiting a fresh writable event.
 			let started = Instant::now();
-			let result = socket.async_io(Interest::WRITABLE, send).await;
-			*waited += started.elapsed();
-			result
+			if direct_pacing {
+				let fd = socket.as_raw_fd();
+				let result = loop {
+					if should_stop() {
+						*waited += started.elapsed();
+						return None;
+					}
+					let mut pfd = libc::pollfd {
+						fd,
+						events: libc::POLLOUT,
+						revents: 0,
+					};
+					// SAFETY: `pfd` points to a valid single-element pollfd for
+					// our open socket descriptor.
+					let ready = unsafe { libc::poll(&mut pfd, 1, 1) };
+					if should_stop() {
+						*waited += started.elapsed();
+						return None;
+					}
+					if ready > 0 {
+						match send() {
+							Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+								// Kernel reported POLLOUT but a multi-segment GSO chunk
+								// may still exceed available wmem; pause briefly to avoid
+								// spinning on POLLOUT.
+								let pause = libc::timespec {
+									tv_sec: 0,
+									tv_nsec: 100_000,
+								};
+								// SAFETY: valid relative timespec with null remainder.
+								unsafe {
+									libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &pause, std::ptr::null_mut());
+								}
+							},
+							other => break other,
+						}
+					} else if ready < 0 {
+						let err = std::io::Error::last_os_error();
+						if err.kind() != std::io::ErrorKind::Interrupted {
+							break Err(err);
+						}
+					}
+				};
+				*waited += started.elapsed();
+				Some(result)
+			} else {
+				let result = socket.async_write_io(send).await;
+				*waited += started.elapsed();
+				Some(result)
+			}
 		},
-		result => result,
+		result => Some(result),
 	}
 }
 
@@ -73,7 +125,14 @@ fn wire_bytes(payload_bytes: usize, shard_count: usize, addr: SocketAddr) -> u64
 	payload.saturating_add(headers)
 }
 
-/// Transmit pacing of the intra-only PyroWave stream.
+/// Transmit pacing for video frames.
+///
+/// PyroWave frames are paced across their bitrate window or negotiated wired
+/// link burst share, anchored to capture time. Conventional inter-frame codecs
+/// (H.264, HEVC, AV1) use bounded burst pacing starting at send time
+/// (`frame_interval == Duration::ZERO`, `burst_bps > 0`) so single-chunk frames
+/// go out immediately while large P-frames and unprotected IDRs do not overflow
+/// `SO_SNDBUF` or burst at NIC line rate into slower downstream hops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FramePacing {
 	/// Negotiated encoder bitrate. A frame is spread across the time its
@@ -366,6 +425,39 @@ pub(super) struct SendFaults {
 	pub stall_duration: Option<Duration>,
 }
 
+/// Direct `clock_nanosleep` for the dedicated `video-tx` OS thread: avoids
+/// `timerfd_settime`, `epoll_wait`, and Tokio worker wakeups (~2,000/s at 4K60)
+/// while bounding each sleep slice so mid-frame pause/reauth checks remain
+/// sub-millisecond. Returns `None` if `should_stop` fires before `deadline`.
+///
+/// The caller checks `should_stop()` immediately before entering and supplies
+/// the `now` already read for the deadline comparison, avoiding an extra
+/// `clock_gettime` and `should_stop()` call on the common single-slice sleep.
+fn sleep_until_direct(
+	mut current: Instant,
+	deadline: Instant,
+	mut should_stop: impl FnMut() -> bool,
+) -> Option<Instant> {
+	const MAX_SLICE: Duration = Duration::from_millis(1);
+	while current < deadline {
+		let remaining = deadline.saturating_duration_since(current).min(MAX_SLICE);
+		let req = libc::timespec {
+			tv_sec: remaining.as_secs() as libc::time_t,
+			tv_nsec: remaining.subsec_nanos() as libc::c_long,
+		};
+		// SAFETY: `req` is a valid relative duration for `CLOCK_MONOTONIC` and
+		// passing a null remainder pointer is explicitly allowed by POSIX/Linux.
+		unsafe {
+			libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &req, std::ptr::null_mut());
+		}
+		if should_stop() {
+			return None;
+		}
+		current = Instant::now();
+	}
+	Some(current)
+}
+
 /// UDP socket for video with GSO and frame-aware super-packet pacing.
 ///
 /// A complete intra frame arrives here at once. Submitting all GSO packets
@@ -377,9 +469,10 @@ pub(crate) struct UdpGsoSocket {
 	pub(super) faults: SendFaults,
 	#[cfg(test)]
 	chunk_starts: Vec<Instant>,
-	socket: UdpSocket,
+	socket: ReadableUdpSocket,
 	udp_state: UdpSocketState,
 	disable_gso: bool,
+	direct_pacing: bool,
 	pacing_timer: Option<PacingTimer>,
 	pacing_timer_initialized: bool,
 }
@@ -392,7 +485,7 @@ impl std::os::fd::AsRawFd for UdpGsoSocket {
 
 impl UdpGsoSocket {
 	pub async fn new(address: &str, port: u16) -> Result<Self, ()> {
-		let socket = UdpSocket::bind((address, port))
+		let socket = ReadableUdpSocket::bind((address, port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
@@ -403,7 +496,7 @@ impl UdpGsoSocket {
 		// target, which drop them after sendmsg already succeeded. At the
 		// default the socket reports WouldBlock first and the rest of the frame
 		// waits in the pacer, where nothing is dropped.
-		let udp_state = UdpSocketState::new(UdpSockRef::from(&socket))
+		let udp_state = UdpSocketState::new(UdpSockRef::from(socket.as_std()))
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
 		// Diagnostic-only bypass; intentionally not a user-facing tuning knob.
 		let disable_gso = std::env::var_os("MOONSHINE_VIDEO_DISABLE_GSO").is_some();
@@ -422,9 +515,16 @@ impl UdpGsoSocket {
 			socket,
 			udp_state,
 			disable_gso,
+			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
 		})
+	}
+
+	/// Enable direct `clock_nanosleep` pacing when this socket is driven by a
+	/// dedicated OS thread (`video-tx`) rather than a shared Tokio worker.
+	pub(crate) fn set_direct_pacing(&mut self, enabled: bool) {
+		self.direct_pacing = enabled;
 	}
 
 	#[cfg(test)]
@@ -457,14 +557,27 @@ impl UdpGsoSocket {
 		self.socket.try_recv_from(buf)
 	}
 
-	/// `pacing` is set for the intra-only PyroWave path. Conventional
-	/// inter-frame codecs retain their established immediate-send behavior.
+	/// Send a packetized video frame, pacing GSO chunks when `pacing` is set.
 	pub async fn send_batch(
 		&mut self,
 		batch: &mut ShardBatch,
 		addr: SocketAddr,
 		pacing: Option<FramePacing>,
 	) -> SendStats {
+		self.send_batch_interruptible(batch, addr, pacing, || false)
+			.await
+			.expect("uninterruptible send_batch cannot be interrupted")
+	}
+
+	/// Like [`Self::send_batch`], returning `None` if `should_stop` triggers
+	/// mid-frame while pacing on the dedicated `video-tx` thread.
+	pub async fn send_batch_interruptible(
+		&mut self,
+		batch: &mut ShardBatch,
+		addr: SocketAddr,
+		pacing: Option<FramePacing>,
+		mut should_stop: impl FnMut() -> bool,
+	) -> Option<SendStats> {
 		let started = Instant::now();
 		*batch.transport_parts().1 = TransportOutcome::default();
 		let shard_size = batch.shard_size();
@@ -474,7 +587,7 @@ impl UdpGsoSocket {
 			..Default::default()
 		};
 		if shard_size == 0 || shard_count == 0 {
-			return stats;
+			return Some(stats);
 		}
 
 		let gso_available = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
@@ -485,7 +598,7 @@ impl UdpGsoSocket {
 		let pacing_duration = pacing
 			.map(|pacing| frame_pacing_duration(batch.encoded_size(), pacing.bitrate_bps))
 			.unwrap_or_default();
-		if !pacing_duration.is_zero() && !self.pacing_timer_initialized {
+		if !self.direct_pacing && !pacing_duration.is_zero() && !self.pacing_timer_initialized {
 			self.pacing_timer_initialized = true;
 			match PacingTimer::new() {
 				Ok(timer) => self.pacing_timer = Some(timer),
@@ -541,30 +654,40 @@ impl UdpGsoSocket {
 		let mut preceding_wire_bytes = 0u64;
 
 		let (bytes, outcome) = batch.transport_parts();
+		let mut last_now = started;
 		for chunk in bytes.chunks(chunk_bytes) {
+			if should_stop() {
+				return None;
+			}
 			if !pacer.segment_duration.is_zero() {
 				let deadline = pacer.deadline_for(preceding_wire_bytes);
-				let now = Instant::now();
-				if now < deadline {
-					if let Some(timer) = &mut self.pacing_timer {
-						if let Err(error) = timer.sleep_until(deadline).await {
-							tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
-							self.pacing_timer = None;
-							tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+				let now = if preceding_wire_bytes == 0 { started } else { last_now };
+				let woken = if now < deadline {
+					if self.direct_pacing {
+						sleep_until_direct(now, deadline, &mut should_stop)?
+					} else if let Some(timer) = &mut self.pacing_timer {
+						match timer.sleep_until(deadline).await {
+							Ok(woken) => woken,
+							Err(error) => {
+								tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
+								self.pacing_timer = None;
+								tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+								Instant::now()
+							},
 						}
 					} else {
 						tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+						Instant::now()
 					}
 				} else {
 					let lateness = now.saturating_duration_since(deadline);
 					if preceding_wire_bytes == 0 && !stats.pacing_rebased {
 						stats.initial_pacing_lateness = lateness;
 					}
-				}
+					now
+				};
 				// Include timer wakeup overshoot, not only arrival after a deadline.
-				stats.max_pacing_lateness = stats
-					.max_pacing_lateness
-					.max(Instant::now().saturating_duration_since(deadline));
+				stats.max_pacing_lateness = stats.max_pacing_lateness.max(woken.saturating_duration_since(deadline));
 			}
 
 			#[cfg(test)]
@@ -586,6 +709,8 @@ impl UdpGsoSocket {
 				};
 				let result = send_with_readiness(
 					&self.socket,
+					self.direct_pacing,
+					&mut should_stop,
 					&mut stats.would_block_events,
 					&mut stats.writable_wait,
 					|| {
@@ -593,12 +718,14 @@ impl UdpGsoSocket {
 						if self.faults.reject_gso {
 							return Err(std::io::ErrorKind::InvalidInput.into());
 						}
-						let result = self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit);
+						let result = self
+							.udp_state
+							.try_send(UdpSockRef::from(self.socket.as_std()), &transmit);
 						chunk_would_block |= matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
 						result
 					},
 				)
-				.await;
+				.await?;
 				if let Err(e) = result {
 					gso_active = false;
 					stats.fallback_chunks = stats.fallback_chunks.saturating_add(1);
@@ -611,8 +738,9 @@ impl UdpGsoSocket {
 							(&mut stats.would_block_events, &mut stats.writable_wait),
 							outcome,
 							true,
+							&mut should_stop,
 						)
-						.await,
+						.await?,
 					);
 				} else {
 					stats.gso_sends = stats.gso_sends.saturating_add(1);
@@ -628,8 +756,9 @@ impl UdpGsoSocket {
 						(&mut stats.would_block_events, &mut stats.writable_wait),
 						outcome,
 						false,
+						&mut should_stop,
 					)
-					.await,
+					.await?,
 				);
 			}
 
@@ -638,13 +767,14 @@ impl UdpGsoSocket {
 					.unwrap_or(u64::MAX)
 					.saturating_mul(header_size),
 			);
+			last_now = Instant::now();
 			// Socket backpressure or full-window stalls rebase remaining chunks at
 			// 1x; minor wakeup jitter inside the frame window is absorbed evenly
 			// across remaining chunks so frames stay within their capture slot.
 			if pacer.on_chunk_sent(
 				preceding_wire_bytes,
 				chunk_wire_bytes,
-				Instant::now(),
+				last_now,
 				chunk_would_block || stats.would_block_events > before_would_block,
 			) {
 				stats.backpressure_rebases = stats.backpressure_rebases.saturating_add(1);
@@ -653,10 +783,11 @@ impl UdpGsoSocket {
 		}
 		stats.outcome = *outcome;
 		stats.wire_bytes = wire_bytes(outcome.submitted_payload_bytes, outcome.submitted_datagrams, addr);
-		stats.elapsed = started.elapsed();
-		stats
+		stats.elapsed = last_now.saturating_duration_since(started);
+		Some(stats)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn send_shards(
 		&self,
 		bytes: &[u8],
@@ -665,9 +796,10 @@ impl UdpGsoSocket {
 		(would_block, waited): (&mut u32, &mut Duration),
 		outcome: &mut TransportOutcome,
 		already_attempted: bool,
-	) -> u32 {
+		should_stop: &mut impl FnMut() -> bool,
+	) -> Option<u32> {
 		if shard_size == 0 {
-			return 0;
+			return Some(0);
 		}
 		let mut sent = 0;
 		for shard in bytes.chunks(shard_size) {
@@ -684,22 +816,29 @@ impl UdpGsoSocket {
 				}
 			}
 			// Use the same readiness and stall observation as raw GSO sends.
-			let result = send_with_readiness(&self.socket, would_block, waited, || {
-				#[cfg(test)]
-				if self.faults.fail_after.is_some_and(|n| outcome.submitted_datagrams >= n) {
-					return Err(std::io::ErrorKind::NetworkUnreachable.into());
-				}
-				socket2::SockRef::from(&self.socket)
-					.send_to(shard, &addr.into())
-					.and_then(|n| {
-						if n == shard.len() {
-							Ok(())
-						} else {
-							Err(std::io::ErrorKind::WriteZero.into())
-						}
-					})
-			})
-			.await;
+			let result = send_with_readiness(
+				&self.socket,
+				self.direct_pacing,
+				should_stop,
+				would_block,
+				waited,
+				|| {
+					#[cfg(test)]
+					if self.faults.fail_after.is_some_and(|n| outcome.submitted_datagrams >= n) {
+						return Err(std::io::ErrorKind::NetworkUnreachable.into());
+					}
+					socket2::SockRef::from(self.socket.as_std())
+						.send_to(shard, &addr.into())
+						.and_then(|n| {
+							if n == shard.len() {
+								Ok(())
+							} else {
+								Err(std::io::ErrorKind::WriteZero.into())
+							}
+						})
+				},
+			)
+			.await?;
 			match result {
 				Ok(()) => {
 					sent += 1;
@@ -712,7 +851,7 @@ impl UdpGsoSocket {
 				},
 			}
 		}
-		sent
+		Some(sent)
 	}
 }
 
@@ -724,8 +863,8 @@ mod tests {
 	async fn loopback_socket(disable_gso: bool) -> (UdpGsoSocket, UdpSocket, SocketAddr) {
 		let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
 		let destination = receiver.local_addr().unwrap();
-		let raw_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-		let udp_state = UdpSocketState::new(UdpSockRef::from(&raw_socket)).unwrap();
+		let raw_socket = ReadableUdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+		let udp_state = UdpSocketState::new(UdpSockRef::from(raw_socket.as_std())).unwrap();
 		(
 			UdpGsoSocket {
 				faults: SendFaults::default(),
@@ -733,6 +872,7 @@ mod tests {
 				socket: raw_socket,
 				udp_state,
 				disable_gso,
+				direct_pacing: false,
 				pacing_timer: None,
 				pacing_timer_initialized: false,
 			},
@@ -763,7 +903,9 @@ mod tests {
 		// socket bound the same way is the expected value.
 		let video = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 		let fresh = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-		let video_sndbuf = socket2::SockRef::from(&video.socket).send_buffer_size().unwrap();
+		let video_sndbuf = socket2::SockRef::from(video.socket.as_std())
+			.send_buffer_size()
+			.unwrap();
 		let fresh_sndbuf = socket2::SockRef::from(&fresh).send_buffer_size().unwrap();
 		assert_eq!(video_sndbuf, fresh_sndbuf);
 	}
@@ -906,8 +1048,13 @@ mod tests {
 		let (sender, receiver) = UnixDatagram::pair().unwrap();
 		sender.set_nonblocking(true).unwrap();
 		receiver.set_nonblocking(true).unwrap();
-		let socket =
-			UdpSocket::from_std(std::net::UdpSocket::from(OwnedFd::from(sender.try_clone().unwrap()))).unwrap();
+		let socket = ReadableUdpSocket::from_tokio(
+			UdpSocket::from_std(std::net::UdpSocket::from(OwnedFd::from(sender.try_clone().unwrap()))).unwrap(),
+		)
+		.unwrap();
+		let watcher =
+			tokio::io::unix::AsyncFd::with_interest(sender.try_clone().unwrap(), tokio::io::Interest::WRITABLE)
+				.unwrap();
 		let fill = || loop {
 			match sender.send(&[0; 1024]) {
 				Ok(_) => {},
@@ -922,19 +1069,26 @@ mod tests {
 				Err(e) => panic!("draining datagram queue: {e}"),
 			}
 		};
-		socket.writable().await.unwrap();
 		fill();
 		let attempts = Cell::new(0);
 		let mut would_block = 0;
 		let mut waited = Duration::default();
-		let mut send = Box::pin(send_with_readiness(&socket, &mut would_block, &mut waited, || {
-			attempts.set(attempts.get() + 1);
-			// Fail promptly if a regression starts spinning inside a single poll.
-			assert!(attempts.get() <= 16, "raw send spun on stale readiness");
-			sender.send(&[1]).map(|_| ())
-		}));
+		let mut never_stop = || false;
+		let mut send = Box::pin(send_with_readiness(
+			&socket,
+			false,
+			&mut never_stop,
+			&mut would_block,
+			&mut waited,
+			|| {
+				attempts.set(attempts.get() + 1);
+				// Fail promptly if a regression starts spinning inside a single poll.
+				assert!(attempts.get() <= 16, "raw send spun on stale readiness");
+				sender.send(&[1]).map(|_| ())
+			},
+		));
 		let mut cx = Context::from_waker(Waker::noop());
-		for expected_attempts in 2..=4 {
+		for expected_attempts in 1..=3 {
 			assert!(send.as_mut().poll(&mut cx).is_pending());
 			assert_eq!(attempts.get(), expected_attempts);
 			for _ in 0..1000 {
@@ -945,30 +1099,19 @@ mod tests {
 				expected_attempts,
 				"retry must await a new readiness event"
 			);
-			// The failed raw retry cleared Tokio's readiness, not just yielded
-			// through cooperative task budgeting.
-			let mut invoked = false;
-			assert_eq!(
-				socket
-					.try_io(Interest::WRITABLE, || {
-						invoked = true;
-						Ok(())
-					})
-					.unwrap_err()
-					.kind(),
-				std::io::ErrorKind::WouldBlock
-			);
-			assert!(!invoked);
 			drain();
-			socket.writable().await.unwrap();
-			if expected_attempts < 4 {
+			// Let the reactor process the kernel writable event on our dup fd.
+			let mut guard = watcher.writable().await.unwrap();
+			guard.clear_ready();
+			tokio::task::yield_now().await;
+			if expected_attempts < 3 {
 				fill();
 			}
 		}
-		assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+		assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(())))));
 		drop(send);
-		assert_eq!(attempts.get(), 5);
-		assert_eq!(would_block, 4);
+		assert_eq!(attempts.get(), 4);
+		assert_eq!(would_block, 3);
 	}
 
 	#[tokio::test]
@@ -977,11 +1120,13 @@ mod tests {
 		use std::task::{Context, Waker};
 
 		let (mut socket, receiver, destination) = loopback_socket(false).await;
-		socket.socket.writable().await.unwrap();
 		let mut would_block = 0;
 		let mut waited = Duration::default();
+		let mut never_stop = || false;
 		let mut send = Box::pin(send_with_readiness(
 			&socket.socket,
+			false,
+			&mut never_stop,
 			&mut would_block,
 			&mut waited,
 			|| {
@@ -992,7 +1137,7 @@ mod tests {
 		));
 		assert!(send.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
 		drop(send);
-		assert_eq!(would_block, 2);
+		assert_eq!(would_block, 1);
 		let stats = socket.send_batch(&mut test_batch(1, 64, 64), destination, None).await;
 		assert_eq!(stats.gso_sends + stats.per_shard_sends, 1);
 		let mut buf = [1; 64];
@@ -1001,16 +1146,57 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn direct_would_block_wait_respects_should_stop() {
+		let (socket, _, _) = loopback_socket(false).await;
+		let mut would_block = 0;
+		let mut waited = Duration::default();
+		let mut checks = 0usize;
+		let mut stop_on_second_check = || {
+			checks += 1;
+			checks >= 2
+		};
+		let result = send_with_readiness(
+			&socket.socket,
+			true,
+			&mut stop_on_second_check,
+			&mut would_block,
+			&mut waited,
+			|| Err(std::io::ErrorKind::WouldBlock.into()),
+		)
+		.await;
+		assert!(
+			result.is_none(),
+			"direct WouldBlock wait must stop when should_stop fires"
+		);
+		assert_eq!(would_block, 1);
+	}
+
+	#[tokio::test]
 	async fn raw_send_fast_path_and_errors_do_not_wait_for_readiness() {
 		let (socket, _, _) = loopback_socket(false).await;
 		let mut would_block = 0;
-		send_with_readiness(&socket.socket, &mut would_block, &mut Duration::default(), || Ok(()))
-			.await
-			.unwrap();
-		let error = send_with_readiness(&socket.socket, &mut would_block, &mut Duration::default(), || {
-			Err(std::io::ErrorKind::InvalidInput.into())
-		})
+		let mut never_stop = || false;
+		send_with_readiness(
+			&socket.socket,
+			false,
+			&mut never_stop,
+			&mut would_block,
+			&mut Duration::default(),
+			|| Ok(()),
+		)
 		.await
+		.unwrap()
+		.unwrap();
+		let error = send_with_readiness(
+			&socket.socket,
+			false,
+			&mut never_stop,
+			&mut would_block,
+			&mut Duration::default(),
+			|| Err(std::io::ErrorKind::InvalidInput.into()),
+		)
+		.await
+		.unwrap()
 		.unwrap_err();
 		assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 		assert_eq!(would_block, 0);
@@ -1376,5 +1562,65 @@ mod tests {
 		assert_eq!(sched_origin, now);
 		assert_eq!(sched_duration, Duration::from_millis(9));
 		assert!(!rebased);
+	}
+
+	#[tokio::test]
+	async fn direct_pacing_spreads_chunks_and_stops_on_interrupt() {
+		let (mut sender, _receiver, destination) = loopback_socket(false).await;
+		sender.set_direct_pacing(true);
+		// Size the batch from the socket's actual chunk capacity so it always
+		// spans multiple paced chunks even on hosts without UDP GSO.
+		let chunk_shards = sender.segments_per_send(1200).max(1);
+		let total_shards = chunk_shards * 3;
+		let wire_bytes = total_shards * 1200;
+		// Target ~15 ms pacing window regardless of chunk count.
+		let bitrate_bps = ((wire_bytes as u64 * 8) * 1_000 / 15).max(1_000_000);
+		let mut batch = test_batch(total_shards, 1200, wire_bytes);
+		let pacing = test_pacing(bitrate_bps);
+		let stats = sender
+			.send_batch_interruptible(&mut batch, destination, Some(pacing), || false)
+			.await
+			.expect("uninterrupted direct-paced batch must complete");
+		assert_eq!(stats.outcome.submitted_datagrams, total_shards);
+		assert!(stats.elapsed >= Duration::from_millis(5), "elapsed={:?}", stats.elapsed);
+
+		// Interrupting after the first chunk stops remaining chunks promptly.
+		let interrupted_shards = chunk_shards * 4;
+		let mut interrupted_batch = test_batch(interrupted_shards, 1200, interrupted_shards * 1200);
+		let mut checks = 0usize;
+		let result = sender
+			.send_batch_interruptible(&mut interrupted_batch, destination, Some(pacing), || {
+				checks += 1;
+				checks > 2
+			})
+			.await;
+		assert!(result.is_none(), "interrupt signal must stop direct-paced batch");
+		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < interrupted_shards);
+	}
+
+	#[test]
+	fn conventional_burst_pacing_preserves_rate_on_oversized_idr_frames() {
+		// Simulate a 4K60 112 Mb/s HEVC stream on a 2.5 GbE host with a 2,235-shard
+		// (~3.14 MB) unprotected IDR frame: burst_bps = 447.6 Mb/s (~57 ms). With
+		// frame_interval = Duration::ZERO, pacing_schedule must keep the full
+		// burst window instead of compressing it to 0.9 * 16.67 ms (15 ms, ~1.7 Gb/s).
+		let bitrate_bps = 111_904_000u64;
+		let burst_bps = super::super::link_budget::conventional_burst_bps(bitrate_bps, 2_500);
+		let link_bps = super::super::link_budget::usable_link_bps(2_500);
+		let shards = 2_235u64;
+		let encoded_bytes = 3_075_000usize;
+		let wire = shards * (1408 + 28);
+		let bitrate_dur = frame_pacing_duration(encoded_bytes, bitrate_bps);
+		let burst_dur = super::super::link_budget::serialization_floor(burst_bps, wire, shards);
+		let pacing_duration = bitrate_dur.min(burst_dur);
+		let link_floor = super::super::link_budget::serialization_floor(link_bps, wire, shards);
+		let now = Instant::now();
+		let (origin, scheduled, rebased, lateness) =
+			pacing_schedule(now, pacing_duration, Duration::ZERO, link_floor, now);
+		assert_eq!(origin, now);
+		assert_eq!(scheduled, burst_dur);
+		assert!(scheduled >= Duration::from_millis(55), "scheduled={scheduled:?}");
+		assert!(!rebased);
+		assert_eq!(lateness, Duration::ZERO);
 	}
 }

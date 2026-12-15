@@ -13,10 +13,7 @@ pub(super) struct CaptureTick {
 	pub released: usize,
 }
 
-/// Release completed scanout holds and flush client events before the static
-/// screen gate. A client waiting for a reusable image cannot commit damage
-/// until its buffer release arrives, even when no new capture is needed.
-/// Only the encoder's acquire/release consumption flag permits dropping a hold.
+#[cfg(test)]
 pub(super) fn prepare_capture<K: Eq + Hash, B>(
 	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
 	indices: &mut HashMap<K, usize>,
@@ -24,16 +21,40 @@ pub(super) fn prepare_capture<K: Eq + Hash, B>(
 	capture_age: Duration,
 	flush_releases: impl FnOnce(),
 ) -> CaptureTick {
-	let previous = held.len();
-	held.retain(|(consumed, buffer_id, _)| {
-		if consumed.load(Ordering::Acquire) {
-			indices.remove(buffer_id);
-			false
+	let mut unused = Vec::new();
+	prepare_capture_recycling(held, indices, &mut unused, 0, screen_dirty, capture_age, flush_releases)
+}
+
+/// Release completed scanout holds and flush client events before the static
+/// screen gate, recycling released `Arc<AtomicBool>` flags whose encoder
+/// reference has already been dropped so direct scanout avoids per-frame
+/// `Arc` heap allocations.
+pub(super) fn prepare_capture_recycling<K: Eq + Hash, B>(
+	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
+	indices: &mut HashMap<K, usize>,
+	recycle_pool: &mut Vec<Arc<AtomicBool>>,
+	recycle_cap: usize,
+	screen_dirty: bool,
+	capture_age: Duration,
+	flush_releases: impl FnOnce(),
+) -> CaptureTick {
+	let mut released = 0usize;
+	let mut i = 0;
+	while i < held.len() {
+		if held[i].0.load(Ordering::Acquire) {
+			let (consumed, buffer_id, _buffer) = held.swap_remove(i);
+			indices.remove(&buffer_id);
+			// Only recycle when we hold the sole remaining reference (both the
+			// encoder's ExportedFrame and any paired overlay hold are gone).
+			if recycle_pool.len() < recycle_cap && Arc::strong_count(&consumed) == 1 {
+				consumed.store(false, Ordering::Relaxed);
+				recycle_pool.push(consumed);
+			}
+			released += 1;
 		} else {
-			true
+			i += 1;
 		}
-	});
-	let released = previous - held.len();
+	}
 	if released != 0 {
 		flush_releases();
 	}
@@ -241,6 +262,64 @@ pub(super) struct TreeLayer {
 	pub root: bool,
 }
 
+/// Whether a scaled focus window matches the conventional converter's
+/// centered aspect-fit contract (`capture::frame::fit_viewport` with bilinear
+/// sampling and black letterbox borders), so GLES composition can be bypassed.
+///
+/// PyroWave (`encoder_scaling_fit == false`) stretches to fill the stream
+/// extent and stays composited. Non-fit scalers (`Integer`, `Fill`, `Stretch`),
+/// nearest-neighbour filters, non-unit global scale and non-zero origins are
+/// also excluded.
+pub(super) fn direct_scaling_contract_matches(
+	encoder_scaling_fit: bool,
+	scaler: super::scaling::UpscaleScaler,
+	filter: smithay::backend::renderer::TextureFilter,
+	global_scale: f64,
+	scale: super::scaling::OutputScale,
+	origin: smithay::utils::Point<i32, smithay::utils::Physical>,
+) -> bool {
+	encoder_scaling_fit
+		&& matches!(
+			scaler,
+			super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
+		)
+		&& filter == smithay::backend::renderer::TextureFilter::Linear
+		&& (global_scale - 1.0).abs() < f64::EPSILON
+		&& origin == smithay::utils::Point::from((0, 0))
+		&& (scale.scale_x - scale.scale_y).abs() < f64::EPSILON
+}
+
+/// When a surface uses `wp_viewport` to scale its entire uncropped buffer
+/// (`view.src == (0, 0, buffer_size)`) onto `expected_size`, return that
+/// `buffer_size` if `fit_viewport(buffer_size, output)` lands on the exact same
+/// output rectangle as `fit_viewport(expected_size, output)`.
+///
+/// This lets conventional `InputConverter` scale the source buffer directly in
+/// one pass without changing output geometry or introducing aspect distortion.
+pub(super) fn viewport_scaled_buffer_size(
+	view: smithay::backend::renderer::utils::SurfaceView,
+	buffer_scale: i32,
+	transform: smithay::utils::Transform,
+	buffer_size: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+	expected_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+	output: smithay::utils::Size<i32, smithay::utils::Logical>,
+) -> Option<smithay::utils::Size<i32, smithay::utils::Logical>> {
+	let buffer_size = buffer_size.filter(|s| s.w > 0 && s.h > 0)?;
+	if transform != smithay::utils::Transform::Normal
+		|| buffer_scale != 1
+		|| view.offset != (0, 0).into()
+		|| view.src.loc != (0.0, 0.0).into()
+		|| view.dst != expected_size
+		|| view.src.size != buffer_size.to_f64()
+	{
+		return None;
+	}
+	let out = (output.w as u32, output.h as u32);
+	let buf_vp = crate::session::capture::frame::fit_viewport((buffer_size.w as u32, buffer_size.h as u32), out);
+	let dst_vp = crate::session::capture::frame::fit_viewport((expected_size.w as u32, expected_size.h as u32), out);
+	(buf_vp == dst_vp).then_some(buffer_size)
+}
+
 /// Whether the topmost buffered surface of a window's tree can be exported
 /// as the whole frame.
 ///
@@ -334,6 +413,25 @@ mod tests {
 		assert_eq!(held.len(), 1);
 		assert_eq!(indices.len(), 1);
 		assert_eq!(released.get(), 0);
+	}
+
+	#[test]
+	fn prepare_capture_recycles_only_unshared_consumed_flags() {
+		let unique_flag = Arc::new(AtomicBool::new(true));
+		let shared_flag = Arc::new(AtomicBool::new(true));
+		let external_ref = shared_flag.clone();
+		let unique_ptr = Arc::as_ptr(&unique_flag);
+		let mut held = vec![(unique_flag, 0usize, ()), (shared_flag, 1usize, ())];
+		let mut indices = HashMap::from([(0, 0), (1, 1)]);
+		let mut pool = Vec::new();
+		let tick = prepare_capture_recycling(&mut held, &mut indices, &mut pool, 4, false, Duration::ZERO, || {});
+		assert_eq!(tick.released, 2);
+		assert!(held.is_empty());
+		assert_eq!(pool.len(), 1);
+		assert_eq!(Arc::as_ptr(&pool[0]), unique_ptr);
+		assert!(!pool[0].load(Ordering::Relaxed));
+		// Still-referenced flag was not reset or recycled.
+		assert!(external_ref.load(Ordering::Relaxed));
 	}
 
 	#[test]
@@ -586,6 +684,160 @@ mod tests {
 				Some(DirectReject::SurfaceTree)
 			);
 		}
+	}
+
+	#[test]
+	fn direct_scaling_contract_matches_conventional_aspect_fit_only() {
+		use super::direct_scaling_contract_matches;
+		use crate::session::capture::frame::fit_viewport;
+		use crate::session::compositor::scaling::{OutputScale, UpscaleScaler};
+		use smithay::backend::renderer::TextureFilter;
+		use smithay::utils::Point;
+
+		let origin = Point::from((0, 0));
+		let downscale = OutputScale::for_source(UpscaleScaler::Auto, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 1.0);
+		assert!(!downscale.is_identity());
+		assert!(direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			origin,
+		));
+		assert!(direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Fit,
+			TextureFilter::Linear,
+			1.0,
+			OutputScale::for_source(UpscaleScaler::Fit, 2796.0, 1290.0, 1920.0, 1080.0, 1.0, 1.0),
+			origin,
+		));
+
+		// PyroWave (encoder_scaling_fit = false) stretches rather than letterboxing.
+		assert!(!direct_scaling_contract_matches(
+			false,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			origin,
+		));
+		// Nearest/pixel filters, non-fit scalers, non-unit global scale, and non-zero origins stay composited.
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Nearest,
+			1.0,
+			downscale,
+			origin,
+		));
+		for rejected in [UpscaleScaler::Integer, UpscaleScaler::Fill, UpscaleScaler::Stretch] {
+			let s = OutputScale::for_source(rejected, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 1.0);
+			assert!(!direct_scaling_contract_matches(
+				true,
+				rejected,
+				TextureFilter::Linear,
+				1.0,
+				s,
+				origin,
+			));
+		}
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			0.95,
+			OutputScale::for_source(UpscaleScaler::Auto, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 0.95),
+			origin,
+		));
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			Point::from((10, 0)),
+		));
+
+		// Verify OutputScale and fit_viewport agree within <= 1 px across aspect ratios.
+		for (src, dst) in [
+			((3840u32, 2160u32), (2796u32, 1290u32)),
+			((3840, 2160), (1920, 1080)),
+			((2560, 1440), (1920, 1080)),
+			((3440, 1440), (1920, 1080)),
+			((1920, 1200), (1920, 1080)),
+		] {
+			let s = OutputScale::for_source(
+				UpscaleScaler::Auto,
+				f64::from(dst.0),
+				f64::from(dst.1),
+				f64::from(src.0),
+				f64::from(src.1),
+				1.0,
+				1.0,
+			);
+			let (vx, vy, vw, vh) = fit_viewport(src, dst);
+			assert!((s.offset_x - f64::from(vx)).abs() <= 1.0, "{src:?}->{dst:?}");
+			assert!((s.offset_y - f64::from(vy)).abs() <= 1.0, "{src:?}->{dst:?}");
+			assert!(
+				(f64::from(src.0) * s.scale_x - f64::from(vw)).abs() <= 1.0,
+				"{src:?}->{dst:?}"
+			);
+			assert!(
+				(f64::from(src.1) * s.scale_y - f64::from(vh)).abs() <= 1.0,
+				"{src:?}->{dst:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn viewport_scaled_buffer_size_accepts_uncropped_aspect_preserving_viewports_only() {
+		use super::viewport_scaled_buffer_size;
+		use smithay::backend::renderer::utils::SurfaceView;
+		use smithay::utils::{Rectangle, Size, Transform};
+
+		let output: Size<i32, smithay::utils::Logical> = (2400, 1080).into();
+		let expected: Size<i32, smithay::utils::Logical> = (3200, 1800).into();
+		let buf: Size<i32, smithay::utils::Logical> = (3840, 2160).into();
+		let view = SurfaceView {
+			src: Rectangle::from_size(buf.to_f64()),
+			dst: expected,
+			offset: (0, 0).into(),
+		};
+		// Exact same 16:9 aspect-fit viewport in 2400x1080 -> accepted with buffer_size.
+		assert_eq!(
+			viewport_scaled_buffer_size(view, 1, Transform::Normal, Some(buf), expected, output),
+			Some(buf)
+		);
+		// Mismatched aspect (3244x1808 vs 3840x2160 produces different fit_viewport width) -> rejected.
+		let drifted: Size<i32, smithay::utils::Logical> = (3244, 1808).into();
+		assert_eq!(
+			viewport_scaled_buffer_size(
+				SurfaceView { dst: drifted, ..view },
+				1,
+				Transform::Normal,
+				Some(buf),
+				drifted,
+				output
+			),
+			None
+		);
+		// Cropped viewport (non-zero src.loc or smaller src.size) -> rejected.
+		assert_eq!(
+			viewport_scaled_buffer_size(
+				SurfaceView {
+					src: Rectangle::new((1.0, 0.0).into(), (3839.0, 2160.0).into()),
+					..view
+				},
+				1,
+				Transform::Normal,
+				Some(buf),
+				expected,
+				output
+			),
+			None
+		);
 	}
 }
 
