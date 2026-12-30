@@ -1210,7 +1210,7 @@ impl Packetizer {
 pub(super) struct FecBlock {
 	pub(super) data: usize,
 	pub(super) parity: usize,
-	percentage: u8,
+	pub(super) percentage: u8,
 }
 
 impl FecBlock {

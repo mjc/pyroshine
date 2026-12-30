@@ -648,10 +648,10 @@ impl ShardBuf {
 		&mut self.data[start..start + self.prefix_size]
 	}
 
-	/// All blocks except the last have the same layout. When the blocks
-	/// divide evenly among workers, join the pool just once per frame.
-	/// A minimum parity request can round up differently in the last block,
-	/// so check that it fits the chunk before splitting the frame.
+	/// All blocks except the last have the same layout. Join the pool once per
+	/// frame whenever the last block fits within the first block's chunk size,
+	/// avoiding a separate `pool.install` (and Rayon spin/yield cycle) per block
+	/// when the block count is not a multiple of the worker count.
 	pub(super) fn encode_frame_parity(
 		&mut self,
 		blocks: &[super::packetizer::FecBlock],
@@ -665,7 +665,6 @@ impl ShardBuf {
 		let frame = &mut self.data[..self.frame_len];
 		if let Some(pool) = pool
 			&& blocks.len() > 1
-			&& blocks.len().is_multiple_of(pool.current_num_threads())
 			&& first.parity * first.data * self.data_size > PARALLEL_PARITY_BYTES
 			&& blocks[blocks.len() - 1].shard_count() <= first.shard_count()
 		{
@@ -674,7 +673,9 @@ impl ShardBuf {
 					.par_chunks_mut(first.shard_count() * stride)
 					.zip_eq(blocks)
 					.for_each(|(bytes, block)| {
-						Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
+						if block.parity > 0 {
+							Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
+						}
 					});
 			});
 			return;
@@ -1057,6 +1058,57 @@ mod tests {
 				}
 				assert!(buf.data[..buf.stride].iter().all(|&b| b == 0xbd));
 				assert!(buf.data[(count + 1) * buf.stride..].iter().all(|&b| b == 0xbd));
+			}
+		}
+	}
+
+	#[test]
+	fn encode_frame_parity_handles_uneven_block_counts_and_zero_parity_tail() {
+		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+		let blocks = [
+			super::super::packetizer::FecBlock {
+				data: 100,
+				parity: 20,
+				percentage: 20,
+			},
+			super::super::packetizer::FecBlock {
+				data: 100,
+				parity: 20,
+				percentage: 20,
+			},
+			super::super::packetizer::FecBlock {
+				data: 40,
+				parity: 0,
+				percentage: 0,
+			},
+		];
+		let total_shards: usize = blocks.iter().map(|b| b.shard_count()).sum();
+		let size = 512;
+		let mut buf = ShardBuf::new(total_shards, size, 0);
+		let mut expected_blocks = Vec::new();
+		let mut offset = 0;
+		for (block_idx, block) in blocks.iter().enumerate() {
+			let mut expected: Vec<Vec<u8>> = (0..block.shard_count())
+				.map(|i| (0..size).map(|j| (block_idx * 53 + i * 37 + j * 13) as u8).collect())
+				.collect();
+			if block.parity > 0 {
+				fec_rs::ReedSolomon::new(block.data, block.parity)
+					.unwrap()
+					.encode(&mut expected)
+					.unwrap();
+			}
+			buf.select_block(offset, block.shard_count());
+			for (i, shard) in expected.iter().take(block.data).enumerate() {
+				buf.shard_mut(i).copy_from_slice(shard);
+			}
+			expected_blocks.push((offset, *block, expected));
+			offset += block.shard_count();
+		}
+		buf.encode_frame_parity(&blocks, Some(&pool));
+		for (start, block, expected) in expected_blocks {
+			buf.select_block(start, block.shard_count());
+			for (i, shard) in expected.iter().enumerate() {
+				assert_eq!(buf.shard_mut(i), shard);
 			}
 		}
 	}
