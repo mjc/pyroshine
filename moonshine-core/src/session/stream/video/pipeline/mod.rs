@@ -1372,7 +1372,7 @@ struct VideoPipelineInner {
 	demand: DemandTracker,
 	/// FEC thread pool shared by this stream's encoder epochs; its threads end
 	/// with the stream.
-	fec_pool: Option<Arc<rayon::ThreadPool>>,
+	fec_pool: Option<Arc<super::packetizer::FecPool>>,
 	/// Receives the failure that ends the stream.
 	stop_cause: crate::session::failure::StopCauseSlot,
 	/// The current authorization: frames for a browser's generation are handed over encoded

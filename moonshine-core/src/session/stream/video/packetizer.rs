@@ -1,7 +1,8 @@
 use super::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect, record_boundaries};
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
-use rayon::prelude::*;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
@@ -32,26 +33,223 @@ pub(crate) fn fec_threads_for(configured: usize, host_threads: usize) -> usize {
 	}
 }
 
+/// Raw pointer wrapper whose caller guarantees disjoint per-index access.
+struct DisjointBase<T>(*mut T);
+// SAFETY: `FecPool::for_each_chunk_mut` hands each index `0..count` to at most
+// one thread, mapping each index to a strictly disjoint subslice of `T: Send`.
+unsafe impl<T: Send> Sync for DisjointBase<T> {}
+
+struct FecJob {
+	run: unsafe fn(*const (), usize),
+	ctx: *const (),
+	count: usize,
+	next: AtomicUsize,
+	panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+#[derive(Clone, Copy)]
+struct JobPtr(*const FecJob);
+// SAFETY: `FecPool::for_each_chunk_mut` holds `job` on its stack, clears
+// `state.job` under the mutex, and waits until `state.in_flight == 0` in a
+// `Drop` guard before returning or unwinding.
+unsafe impl Send for JobPtr {}
+
+struct FecPoolState {
+	generation: u64,
+	job: Option<JobPtr>,
+	in_flight: usize,
+	stop: bool,
+}
+
+/// Persistent blocking worker pool for per-frame FEC parity and AES-GCM.
+///
+/// Unlike Rayon's work-stealing pool, idle workers park immediately on a
+/// `Condvar` with no `sched_yield` spin loop, and the calling thread executes
+/// chunks too so `N` logical threads spawn only `N - 1` helper threads.
+pub(crate) struct FecPool {
+	shared: Arc<(Mutex<FecPoolState>, Condvar, Condvar)>,
+	workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl FecPool {
+	fn new(threads: usize) -> Self {
+		let shared = Arc::new((
+			Mutex::new(FecPoolState {
+				generation: 0,
+				job: None,
+				in_flight: 0,
+				stop: false,
+			}),
+			Condvar::new(),
+			Condvar::new(),
+		));
+		let mut workers = Vec::with_capacity(threads.saturating_sub(1));
+		for index in 0..threads.saturating_sub(1) {
+			let shared = Arc::clone(&shared);
+			match std::thread::Builder::new()
+				.name(format!("video-fec-{index}"))
+				.spawn(move || Self::worker_loop(shared))
+			{
+				Ok(handle) => workers.push(handle),
+				Err(error) => {
+					tracing::warn!(%error, index, "Could not spawn FEC worker thread");
+					break;
+				},
+			}
+		}
+		Self { shared, workers }
+	}
+
+	pub(crate) fn num_threads(&self) -> usize {
+		self.workers.len() + 1
+	}
+
+	fn run_job(job: &FecJob) {
+		loop {
+			let idx = job.next.fetch_add(1, Ordering::Relaxed);
+			if idx >= job.count {
+				break;
+			}
+			// SAFETY: `job.ctx` and `job.run` remain valid until `in_flight == 0`
+			// after `state.job` is cleared; `idx < job.count` is claimed once.
+			if let Err(payload) = catch_unwind(AssertUnwindSafe(|| unsafe { (job.run)(job.ctx, idx) })) {
+				job.next.store(job.count, Ordering::Relaxed);
+				let mut slot = job.panic.lock().unwrap_or_else(|e| e.into_inner());
+				if slot.is_none() {
+					*slot = Some(payload);
+				}
+				break;
+			}
+		}
+	}
+
+	fn worker_loop(shared: Arc<(Mutex<FecPoolState>, Condvar, Condvar)>) {
+		let (lock, work_cv, done_cv) = &*shared;
+		let mut seen_gen = 0u64;
+		loop {
+			let job_ptr = {
+				let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+				loop {
+					if state.stop {
+						return;
+					}
+					if state.generation != seen_gen {
+						seen_gen = state.generation;
+						if let Some(job) = state.job {
+							state.in_flight += 1;
+							break job;
+						}
+					}
+					state = work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+				}
+			};
+			// SAFETY: `in_flight` was incremented under `lock` while `state.job`
+			// pointed to this live stack `FecJob`; the caller waits for
+			// `in_flight == 0` before popping its stack frame.
+			Self::run_job(unsafe { &*job_ptr.0 });
+			let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+			state.in_flight -= 1;
+			if state.in_flight == 0 && state.job.is_none() {
+				done_cv.notify_one();
+			}
+		}
+	}
+
+	/// Process disjoint chunks of `slice` of up to `chunk_size` elements across
+	/// the calling thread and parked workers, blocking until all chunks finish.
+	pub(crate) fn for_each_chunk_mut<T, F>(&self, slice: &mut [T], chunk_size: usize, f: F)
+	where
+		T: Send,
+		F: Fn(usize, &mut [T]) + Sync,
+	{
+		assert!(chunk_size > 0);
+		let len = slice.len();
+		let count = len.div_ceil(chunk_size);
+		if count <= 1 || self.workers.is_empty() {
+			for (idx, chunk) in slice.chunks_mut(chunk_size).enumerate() {
+				f(idx, chunk);
+			}
+			return;
+		}
+		let base = DisjointBase(slice.as_mut_ptr());
+		let run_chunk = |idx: usize| {
+			let base = &base;
+			let start = idx * chunk_size;
+			let chunk_len = (len - start).min(chunk_size);
+			// SAFETY: `idx < count` is unique per invocation and `[start, start + chunk_len)`
+			// is strictly disjoint from every other chunk inside `slice`.
+			let chunk = unsafe { std::slice::from_raw_parts_mut(base.0.add(start), chunk_len) };
+			f(idx, chunk);
+		};
+		fn invoke_fn<C: Fn(usize) + Sync>(_: &C) -> unsafe fn(*const (), usize) {
+			// SAFETY: caller ensures `ctx` points to the live stack `C` until `in_flight == 0`.
+			|ctx, idx| unsafe { (*(ctx as *const C))(idx) }
+		}
+		let job = FecJob {
+			run: invoke_fn(&run_chunk),
+			ctx: std::ptr::from_ref(&run_chunk).cast(),
+			count,
+			next: AtomicUsize::new(0),
+			panic: Mutex::new(None),
+		};
+		struct FinishGuard<'a> {
+			shared: &'a (Mutex<FecPoolState>, Condvar, Condvar),
+		}
+		impl Drop for FinishGuard<'_> {
+			fn drop(&mut self) {
+				let (lock, _, done_cv) = self.shared;
+				let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+				state.job = None;
+				while state.in_flight != 0 {
+					state = done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+				}
+			}
+		}
+		let wake_count = (count - 1).min(self.workers.len());
+		let (lock, work_cv, _) = &*self.shared;
+		{
+			let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+			state.generation = state.generation.wrapping_add(1);
+			state.job = Some(JobPtr(&job));
+		}
+		let _guard = FinishGuard { shared: &self.shared };
+		for _ in 0..wake_count {
+			work_cv.notify_one();
+		}
+		Self::run_job(&job);
+		drop(_guard);
+		if let Some(payload) = job.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
+			resume_unwind(payload);
+		}
+	}
+}
+
+impl Drop for FecPool {
+	fn drop(&mut self) {
+		let (lock, work_cv, _) = &*self.shared;
+		{
+			let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+			state.stop = true;
+			state.job = None;
+		}
+		work_cv.notify_all();
+		for handle in self.workers.drain(..) {
+			let _ = handle.join();
+		}
+	}
+}
+
 /// The FEC thread pool of one video stream.
 ///
-/// The packetizer splits parity work across blocks or rows. Rayon's global
-/// pool woke every CPU for each block, about 19,000 wakeups/s at 4K120
-/// on a 16-thread CPU. Those threads competed with the game and lived for the whole process.
-/// A small named pool keeps the parallel speedup without that fan-out, and its
-/// threads end with the stream. `None` (the pool could not start) computes on
-/// the global pool.
-pub(crate) fn fec_thread_pool(configured: usize) -> Option<Arc<rayon::ThreadPool>> {
+/// The packetizer splits parity and encryption work across blocks or chunks.
+/// A small blocking pool avoids global fan-out and Rayon's per-frame
+/// `sched_yield` spin loop, and its threads end with the stream.
+pub(crate) fn fec_thread_pool(configured: usize) -> Option<Arc<FecPool>> {
 	// Honors CPU affinity and cgroup quotas, unlike a raw core count.
 	let host_threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
 	let threads = fec_threads_for(configured, host_threads);
 	tracing::debug!(threads, host_threads, configured, "Starting the video FEC thread pool");
-	rayon::ThreadPoolBuilder::new()
-		.num_threads(threads)
-		.thread_name(|index| format!("video-fec-{index}"))
-		.build()
-		.inspect_err(|error| tracing::warn!(%error, "Could not start the FEC thread pool"))
-		.ok()
-		.map(Arc::new)
+	Some(Arc::new(FecPool::new(threads)))
 }
 
 const NV_VIDEO_PACKET_SIZE: usize = 16;
@@ -236,7 +434,7 @@ pub(crate) struct Packetizer {
 	/// Rate limit recurring layout warnings for consistently large frames.
 	last_fec_warning: Option<Instant>,
 	/// The stream's FEC thread pool (see [`fec_thread_pool`]).
-	fec_pool: Option<Arc<rayon::ThreadPool>>,
+	fec_pool: Option<Arc<FecPool>>,
 	/// Recycled backing allocations shared with emitted [`ShardBatch`]es.
 	shard_pool: ShardBufferPool,
 }
@@ -775,7 +973,7 @@ impl Packetizer {
 	}
 
 	/// Compute large FEC blocks on `pool` (see [`fec_thread_pool`]).
-	pub(crate) fn with_fec_pool(mut self, pool: Option<Arc<rayon::ThreadPool>>) -> Self {
+	pub(crate) fn with_fec_pool(mut self, pool: Option<Arc<FecPool>>) -> Self {
 		self.fec_pool = pool;
 		self
 	}
@@ -907,21 +1105,25 @@ impl Packetizer {
 			debug_assert_eq!(storage.len(), frame_shards * stride);
 			if frame_shards >= PARALLEL_ENCRYPT_MIN_SHARDS
 				&& let Some(pool) = self.fec_pool.as_deref()
-				&& pool.current_num_threads() > 1
+				&& pool.num_threads() > 1
 			{
 				let chunk_bytes = PARALLEL_ENCRYPT_CHUNK_SHARDS * stride;
-				pool.install(|| {
-					storage
-						.par_chunks_mut(chunk_bytes)
-						.enumerate()
-						.try_for_each(|(chunk_idx, chunk)| {
-							let base_counter = first_counter + (chunk_idx * PARALLEL_ENCRYPT_CHUNK_SHARDS) as u64;
-							for (i, slot) in chunk.chunks_exact_mut(stride).enumerate() {
-								encrypt_shard_slot(cipher, base_counter + i as u64, frame_number_le, slot)?;
-							}
-							Ok::<(), ()>(())
-						})
-				})?;
+				let failed = std::sync::atomic::AtomicBool::new(false);
+				pool.for_each_chunk_mut(storage, chunk_bytes, |chunk_idx, chunk| {
+					if failed.load(Ordering::Relaxed) {
+						return;
+					}
+					let base_counter = first_counter + (chunk_idx * PARALLEL_ENCRYPT_CHUNK_SHARDS) as u64;
+					for (i, slot) in chunk.chunks_exact_mut(stride).enumerate() {
+						if encrypt_shard_slot(cipher, base_counter + i as u64, frame_number_le, slot).is_err() {
+							failed.store(true, Ordering::Relaxed);
+							return;
+						}
+					}
+				});
+				if failed.load(Ordering::Relaxed) {
+					return Err(());
+				}
 			} else {
 				for (i, slot) in storage.chunks_exact_mut(stride).enumerate() {
 					encrypt_shard_slot(cipher, first_counter + i as u64, frame_number_le, slot)?;

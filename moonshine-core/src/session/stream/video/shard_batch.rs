@@ -540,7 +540,7 @@ const PARALLEL_PARITY_BYTES: usize = 1_000_000;
 
 enum RowSchedule<'a> {
 	Serial,
-	Parallel(Option<&'a rayon::ThreadPool>),
+	Parallel(Option<&'a super::packetizer::FecPool>),
 }
 
 impl ShardBuf {
@@ -655,10 +655,8 @@ impl ShardBuf {
 	pub(super) fn encode_frame_parity(
 		&mut self,
 		blocks: &[super::packetizer::FecBlock],
-		pool: Option<&rayon::ThreadPool>,
+		pool: Option<&super::packetizer::FecPool>,
 	) {
-		use rayon::prelude::*;
-
 		let first = blocks[0];
 		let stride = self.stride;
 		let prefix = self.prefix_size;
@@ -668,15 +666,11 @@ impl ShardBuf {
 			&& first.parity * first.data * self.data_size > PARALLEL_PARITY_BYTES
 			&& blocks[blocks.len() - 1].shard_count() <= first.shard_count()
 		{
-			pool.install(|| {
-				frame
-					.par_chunks_mut(first.shard_count() * stride)
-					.zip_eq(blocks)
-					.for_each(|(bytes, block)| {
-						if block.parity > 0 {
-							Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
-						}
-					});
+			pool.for_each_chunk_mut(frame, first.shard_count() * stride, |idx, bytes| {
+				let block = blocks[idx];
+				if block.parity > 0 {
+					Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
+				}
 			});
 			return;
 		}
@@ -694,7 +688,6 @@ impl ShardBuf {
 	/// Data rows are the identity, so the sender needs no per-layout matrix.
 	fn encode_block(block: &mut [u8], stride: usize, prefix: usize, data_shards: usize, schedule: RowSchedule<'_>) {
 		use fec_rs::galois;
-		use rayon::prelude::*;
 		use std::sync::LazyLock;
 
 		static INVERSE: LazyLock<[u8; 256]> =
@@ -732,15 +725,11 @@ impl ShardBuf {
 						}
 					}
 				};
-				if let RowSchedule::Parallel(pool) = schedule
+				if let RowSchedule::Parallel(Some(pool)) = schedule
 					&& rows > group_rows
 					&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
 				{
-					let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
-					match pool {
-						Some(pool) => pool.install(parallel),
-						None => parallel(),
-					}
+					pool.for_each_chunk_mut(parity, group_size, |index, slots| group((index, slots)));
 				} else {
 					parity.chunks_mut(group_size).enumerate().for_each(group);
 				}
@@ -765,15 +754,11 @@ impl ShardBuf {
 				mul_xor(inverse[column ^ row], &input[prefix..], output);
 			}
 		};
-		if let RowSchedule::Parallel(pool) = schedule
+		if let RowSchedule::Parallel(Some(pool)) = schedule
 			&& rows > 1
 			&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
 		{
-			let mut parallel = || parity.par_chunks_mut(stride).enumerate().for_each(encode);
-			match pool {
-				Some(pool) => pool.install(parallel),
-				None => parallel(),
-			}
+			pool.for_each_chunk_mut(parity, stride, |row, slot| encode((row, slot)));
 		} else {
 			parity.chunks_mut(stride).enumerate().for_each(encode);
 		}
@@ -1005,7 +990,7 @@ mod tests {
 
 	#[test]
 	fn parity_matches_fec_rs_and_preserves_prefixes_and_adjacent_blocks() {
-		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+		let pool = super::super::packetizer::fec_thread_pool(2).unwrap();
 		for (data, parity, size) in [
 			(1, 1, 33),
 			(1, 4, 128),
@@ -1064,7 +1049,7 @@ mod tests {
 
 	#[test]
 	fn encode_frame_parity_handles_uneven_block_counts_and_zero_parity_tail() {
-		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+		let pool = super::super::packetizer::fec_thread_pool(2).unwrap();
 		let blocks = [
 			super::super::packetizer::FecBlock {
 				data: 100,
