@@ -325,21 +325,18 @@ pub(super) fn spawn_watchdog(
 		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 		let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
 		let mut previous: Option<(u64, Instant)> = None;
+		let mut text_buf = String::with_capacity(4096);
 		while let Ok(scheduled) = stop.wrap_cancel(interval.tick()).await {
 			let now = Instant::now();
 			let runtime_lateness_us = duration_micros_u64(scheduled.elapsed());
 			let packet_queue = packets.upgrade().map(|tx| tx.max_capacity() - tx.capacity());
-			let cpu_ticks = std::fs::read_to_string("/proc/self/stat")
-				.ok()
-				.and_then(|stat| process_cpu_ticks(&stat));
+			let cpu_ticks = read_text_into("/proc/self/stat", &mut text_buf).and_then(process_cpu_ticks);
 			let cpu_percent = cpu_ticks.zip(previous).map(|(ticks, (old, sampled))| {
 				ticks.saturating_sub(old) as f64 / ticks_per_second / now.duration_since(sampled).as_secs_f64() * 100.0
 			});
 			previous = cpu_ticks.map(|ticks| (ticks, now));
-			let open_fds = std::fs::read_dir("/proc/self/fd")
-				.ok()
-				.map(|fds| fds.count().saturating_sub(1));
-			let rss_kib = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+			let open_fds = count_open_fds();
+			let rss_kib = read_text_into("/proc/self/status", &mut text_buf).and_then(|status| {
 				status.lines().find_map(|line| {
 					line.strip_prefix("VmRSS:")?
 						.split_whitespace()
@@ -360,11 +357,34 @@ pub(super) fn spawn_watchdog(
 	});
 }
 
+fn read_text_into<'a>(path: &str, buf: &'a mut String) -> Option<&'a str> {
+	use std::io::Read as _;
+	let mut file = std::fs::File::open(path).ok()?;
+	buf.clear();
+	file.read_to_string(buf).ok()?;
+	Some(buf.as_str())
+}
+
+fn count_open_fds() -> Option<usize> {
+	use std::mem::MaybeUninit;
+	let fds = std::fs::File::open("/proc/self/fd").ok()?;
+	let mut buf = [MaybeUninit::uninit(); 4096];
+	let mut dir = rustix::fs::RawDir::new(&fds, &mut buf);
+	let mut count = 0usize;
+	while let Some(Ok(entry)) = dir.next() {
+		let name = entry.file_name().to_bytes();
+		if name != b"." && name != b".." {
+			count += 1;
+		}
+	}
+	Some(count.saturating_sub(1))
+}
+
 fn process_cpu_ticks(stat: &str) -> Option<u64> {
 	// comm may contain spaces and parentheses. Field 3 starts after its final ')'.
-	let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-	let user = fields.get(11)?.parse::<u64>().ok()?;
-	let system = fields.get(12)?.parse::<u64>().ok()?;
+	let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+	let user = fields.nth(11)?.parse::<u64>().ok()?;
+	let system = fields.next()?.parse::<u64>().ok()?;
 	Some(user.saturating_add(system))
 }
 

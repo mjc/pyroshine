@@ -268,7 +268,10 @@ fn read_fdinfo_entry(path: &str, text_buf: &mut String) -> Option<Entry> {
 /// The fdinfo and descriptor numbers of every DRM file a process has open.
 /// Unreadable processes (exited, or another user's) have none.
 fn scan_drm_entries(process: &Path, text_buf: &mut String) -> (Vec<u32>, Vec<Entry>) {
-	let Ok(fds) = std::fs::File::open(process.join("fd")) else {
+	let mut info_path = String::with_capacity(64);
+	let process_str = process.to_string_lossy();
+	let _ = write!(&mut info_path, "{process_str}/fd");
+	let Ok(fds) = std::fs::File::open(&info_path) else {
 		return (Vec::new(), Vec::new());
 	};
 	// Games can have thousands of open files. Inspect just the device prefix
@@ -279,8 +282,6 @@ fn scan_drm_entries(process: &Path, text_buf: &mut String) -> (Vec<u32>, Vec<Ent
 	let mut dir = RawDir::new(&fds, &mut buf);
 	let mut drm_fds = Vec::new();
 	let mut entries = Vec::new();
-	let mut info_path = String::with_capacity(64);
-	let process_str = process.to_string_lossy();
 	while let Some(Ok(fd)) = dir.next() {
 		let name = fd.file_name();
 		if name.to_bytes().starts_with(b".")

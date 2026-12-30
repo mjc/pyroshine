@@ -1,6 +1,7 @@
 //! Device sensors from sysfs: `hwmon` for every driver, plus amdgpu's busy
 //! and VRAM counters and Intel's GPU frequency.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -20,9 +21,121 @@ pub(super) struct Readings {
 	pub vram_total_bytes: Option<u64>,
 }
 
+enum TempKind {
+	Edge,
+	Hotspot,
+}
+
+enum FreqKind {
+	Core,
+	Memory,
+}
+
+struct HwmonPaths {
+	temps: Vec<(PathBuf, TempKind)>,
+	power_average: Option<PathBuf>,
+	power_input: Option<PathBuf>,
+	power_cap: Option<PathBuf>,
+	power_max: Option<PathBuf>,
+	energy_input: Option<PathBuf>,
+	freqs: Vec<(PathBuf, FreqKind)>,
+}
+
+impl HwmonPaths {
+	fn discover(hwmon: &Path, buf: &mut String) -> Self {
+		let existing = |name: &str| {
+			let p = hwmon.join(name);
+			p.exists().then_some(p)
+		};
+		let mut temps = Vec::new();
+		for index in 1..=8 {
+			let input = hwmon.join(format!("temp{index}_input"));
+			if !input.exists() {
+				continue;
+			}
+			let label_path = hwmon.join(format!("temp{index}_label"));
+			let kind = match read_text(&label_path, buf).map(|s| s.trim().to_ascii_lowercase()) {
+				Some(label) if label == "junction" || label == "hotspot" => Some(TempKind::Hotspot),
+				Some(label) if label == "edge" || label == "gpu" || label == "pkg" => Some(TempKind::Edge),
+				None => Some(TempKind::Edge),
+				Some(_) => None,
+			};
+			if let Some(kind) = kind {
+				temps.push((input, kind));
+			}
+		}
+		let mut freqs = Vec::new();
+		for index in 1..=4 {
+			let input = hwmon.join(format!("freq{index}_input"));
+			if !input.exists() {
+				continue;
+			}
+			let label_path = hwmon.join(format!("freq{index}_label"));
+			let kind = match read_text(&label_path, buf).map(|s| s.trim().to_ascii_lowercase()) {
+				Some(label) if label == "sclk" => Some(FreqKind::Core),
+				Some(label) if label == "mclk" => Some(FreqKind::Memory),
+				_ => None,
+			};
+			if let Some(kind) = kind {
+				freqs.push((input, kind));
+			}
+		}
+		Self {
+			temps,
+			power_average: existing("power1_average"),
+			power_input: existing("power1_input"),
+			power_cap: existing("power1_cap"),
+			power_max: existing("power1_max"),
+			energy_input: existing("energy1_input"),
+			freqs,
+		}
+	}
+
+	fn read(&self, readings: &mut Readings, buf: &mut String) {
+		for (path, kind) in &self.temps {
+			let Some(millidegrees) = number(path, buf) else {
+				continue;
+			};
+			let celsius = millidegrees / 1000.0;
+			match kind {
+				TempKind::Hotspot => readings.hotspot_c = readings.hotspot_c.or(Some(celsius)),
+				TempKind::Edge => readings.temperature_c = readings.temperature_c.or(Some(celsius)),
+			}
+		}
+		// amdgpu reports `power1_average` (or `power1_input` on newer parts), in µW.
+		let power = self
+			.power_average
+			.as_deref()
+			.and_then(|p| number(p, buf))
+			.or_else(|| self.power_input.as_deref().and_then(|p| number(p, buf)));
+		readings.power_w = readings.power_w.or(power.map(|microwatts| microwatts / 1e6));
+		let cap = self
+			.power_cap
+			.as_deref()
+			.and_then(|p| number(p, buf))
+			.or_else(|| self.power_max.as_deref().and_then(|p| number(p, buf)));
+		readings.power_limit_w = readings
+			.power_limit_w
+			.or(cap.filter(|cap| *cap > 0.0).map(|microwatts| microwatts / 1e6));
+		for (path, kind) in &self.freqs {
+			let Some(hertz) = number(path, buf) else {
+				continue;
+			};
+			let mhz = Some(hertz / 1e6);
+			match kind {
+				FreqKind::Core => readings.core_clock_mhz = readings.core_clock_mhz.or(mhz),
+				FreqKind::Memory => readings.memory_clock_mhz = readings.memory_clock_mhz.or(mhz),
+			}
+		}
+	}
+}
+
 pub(super) struct Sensors {
-	device: PathBuf,
-	hwmon: Vec<PathBuf>,
+	gpu_busy: Option<PathBuf>,
+	vcn_busy: Option<PathBuf>,
+	vram_used: Option<PathBuf>,
+	vram_total: Option<PathBuf>,
+	hwmon: Vec<HwmonPaths>,
 	/// Intel's actual-frequency file (i915 `gt_act_freq_mhz`, xe `act_freq`)
 	/// and requested-frequency file (`gt_cur_freq_mhz`, `cur_freq`). The
 	/// actual frequency is a point sample that reads 0 whenever the GT is
@@ -31,12 +144,23 @@ pub(super) struct Sensors {
 	/// Previous energy counter (µJ) and when it was read, for drivers that
 	/// report energy instead of power (Intel discrete GPUs).
 	energy: Option<(u64, Instant)>,
+	buf: String,
 }
 
 impl Sensors {
 	pub(super) fn new(device: &DrmDevice) -> Self {
+		let mut buf = String::with_capacity(64);
+		let existing = |name: &str| {
+			let p = device.sysfs.join(name);
+			p.exists().then_some(p)
+		};
 		let hwmon = std::fs::read_dir(device.sysfs.join("hwmon"))
-			.map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()).collect())
+			.map(|entries| {
+				entries
+					.filter_map(Result::ok)
+					.map(|entry| HwmonPaths::discover(&entry.path(), &mut buf))
+					.collect()
+			})
 			.unwrap_or_default();
 		let intel_frequency = match device.driver.as_deref() {
 			Some("i915") => first_existing(
@@ -52,27 +176,32 @@ impl Sensors {
 			_ => None,
 		};
 		Self {
-			device: device.sysfs.clone(),
+			gpu_busy: existing("gpu_busy_percent"),
+			vcn_busy: existing("vcn_busy_percent"),
+			vram_used: existing("mem_info_vram_used"),
+			vram_total: existing("mem_info_vram_total"),
 			hwmon,
 			intel_frequency,
 			energy: None,
+			buf,
 		}
 	}
 
 	pub(super) fn read(&mut self, now: Instant) -> Readings {
 		let mut readings = Readings {
-			busy_percent: number(&self.device.join("gpu_busy_percent")),
-			encoder_busy_percent: number(&self.device.join("vcn_busy_percent")),
-			vram_used_bytes: integer(&self.device.join("mem_info_vram_used")),
-			vram_total_bytes: integer(&self.device.join("mem_info_vram_total")),
-			core_clock_mhz: self
-				.intel_frequency
-				.as_ref()
-				.and_then(|(actual, requested)| number(actual).filter(|mhz| *mhz > 0.0).or_else(|| number(requested))),
+			busy_percent: self.gpu_busy.as_deref().and_then(|p| number(p, &mut self.buf)),
+			encoder_busy_percent: self.vcn_busy.as_deref().and_then(|p| number(p, &mut self.buf)),
+			vram_used_bytes: self.vram_used.as_deref().and_then(|p| integer(p, &mut self.buf)),
+			vram_total_bytes: self.vram_total.as_deref().and_then(|p| integer(p, &mut self.buf)),
+			core_clock_mhz: self.intel_frequency.as_ref().and_then(|(actual, requested)| {
+				number(actual, &mut self.buf)
+					.filter(|mhz| *mhz > 0.0)
+					.or_else(|| number(requested, &mut self.buf))
+			}),
 			..Default::default()
 		};
 		for hwmon in &self.hwmon {
-			read_hwmon(hwmon, &mut readings);
+			hwmon.read(&mut readings, &mut self.buf);
 		}
 		if readings.power_w.is_none() {
 			readings.power_w = self.power_from_energy(now);
@@ -85,7 +214,7 @@ impl Sensors {
 		let energy = self
 			.hwmon
 			.iter()
-			.find_map(|hwmon| integer(&hwmon.join("energy1_input")))?;
+			.find_map(|hwmon| hwmon.energy_input.as_deref().and_then(|p| integer(p, &mut self.buf)))?;
 		let previous = self.energy.replace((energy, now));
 		let (last, at) = previous?;
 		let seconds = now.saturating_duration_since(at).as_secs_f64();
@@ -97,51 +226,19 @@ fn first_existing(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 	paths.into_iter().find(|path| path.exists())
 }
 
-fn read_hwmon(hwmon: &Path, readings: &mut Readings) {
-	let label = |prefix: &str| {
-		std::fs::read_to_string(hwmon.join(format!("{prefix}_label")))
-			.map(|label| label.trim().to_ascii_lowercase())
-			.ok()
-	};
-	for index in 1..=8 {
-		let prefix = format!("temp{index}");
-		let Some(millidegrees) = number(&hwmon.join(format!("{prefix}_input"))) else {
-			continue;
-		};
-		let celsius = millidegrees / 1000.0;
-		match label(&prefix).as_deref() {
-			Some("junction" | "hotspot") => readings.hotspot_c = readings.hotspot_c.or(Some(celsius)),
-			Some("edge" | "gpu" | "pkg") | None => readings.temperature_c = readings.temperature_c.or(Some(celsius)),
-			_ => {},
-		}
-	}
-	// amdgpu reports `power1_average` (or `power1_input` on newer parts), in µW.
-	let power = number(&hwmon.join("power1_average")).or_else(|| number(&hwmon.join("power1_input")));
-	readings.power_w = readings.power_w.or(power.map(|microwatts| microwatts / 1e6));
-	let cap = number(&hwmon.join("power1_cap")).or_else(|| number(&hwmon.join("power1_max")));
-	readings.power_limit_w = readings
-		.power_limit_w
-		.or(cap.filter(|cap| *cap > 0.0).map(|microwatts| microwatts / 1e6));
-	for index in 1..=4 {
-		let prefix = format!("freq{index}");
-		let Some(hertz) = number(&hwmon.join(format!("{prefix}_input"))) else {
-			continue;
-		};
-		let mhz = Some(hertz / 1e6);
-		match label(&prefix).as_deref() {
-			Some("sclk") => readings.core_clock_mhz = readings.core_clock_mhz.or(mhz),
-			Some("mclk") => readings.memory_clock_mhz = readings.memory_clock_mhz.or(mhz),
-			_ => {},
-		}
-	}
+fn read_text<'a>(path: &Path, buf: &'a mut String) -> Option<&'a str> {
+	let mut file = std::fs::File::open(path).ok()?;
+	buf.clear();
+	file.read_to_string(buf).ok()?;
+	Some(buf.as_str())
 }
 
-fn number(path: &Path) -> Option<f64> {
-	std::fs::read_to_string(path).ok()?.trim().parse().ok()
+fn number(path: &Path, buf: &mut String) -> Option<f64> {
+	read_text(path, buf)?.trim().parse().ok()
 }
 
-fn integer(path: &Path) -> Option<u64> {
-	std::fs::read_to_string(path).ok()?.trim().parse().ok()
+fn integer(path: &Path, buf: &mut String) -> Option<u64> {
+	read_text(path, buf)?.trim().parse().ok()
 }
 
 #[cfg(test)]
