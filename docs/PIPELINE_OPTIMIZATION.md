@@ -408,15 +408,13 @@ large blocks across workers by parity row. A single row group or a block
 with at most 1,000,000 bytes of work (`data_count × parity_count × shard_bytes`,
 excluding encryption prefixes) needs no separate pool dispatch.
 
-The stream's rayon pool of `video-fec-*` threads
+The stream's blocking `FecPool` of `video-fec-*` helper threads
 ([`fec_threads`](CONFIGURATION.md#streamvideo)) defaults to a quarter of the
 host's hardware threads as `available_parallelism` reports them (CPU affinity
-and cgroup quotas included), at least one and at most four. The threads end
-with the stream. Rayon's global pool would use one thread per CPU, wake all of
-them for each block and live for the whole process: on a 16-thread CPU at
-PyroWave 4:4:4 4K120 that was ~19,000 wakeups/s and twice the process's CPU
-time for the same 120 µs packetization. Eight threads matched four (121 µs at
-more CPU time); two took 157–160 µs and one 254 µs.
+and cgroup quotas included), at least one and at most four. The calling thread
+participates directly (so `N` logical threads spawn `N - 1` helper threads),
+idle workers park on a `Condvar` without Rayon's `sched_yield` spin loop, and
+the threads end with the stream.
 
 ## Encoder backends and input ownership
 
