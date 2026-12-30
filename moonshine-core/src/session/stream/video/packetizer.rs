@@ -599,10 +599,45 @@ impl<'a> ShardPayloadWriter<'a> {
 		self.storage[self.shard_start + NV_PACKET_OFFSET + 9] |= 0x80;
 	}
 
+	/// Inline small-copy helper covering PyroWave's typical 8–256 B blocks
+	/// (and shard-straddling splits) via overlapping fixed-size loads/stores so
+	/// hot loops avoid calling glibc `memmove@PLT` on every medium block.
+	///
+	/// # Safety
+	/// `src..src+len` and `dst..dst+len` must be valid for reads/writes and non-overlapping.
+	#[inline(always)]
+	unsafe fn copy_block(s: *const u8, d: *mut u8, len: usize) {
+		unsafe {
+			if len <= 16 {
+				if len >= 8 {
+					std::ptr::copy_nonoverlapping(s, d, 8);
+					std::ptr::copy_nonoverlapping(s.add(len - 8), d.add(len - 8), 8);
+				} else {
+					std::ptr::copy_nonoverlapping(s, d, len);
+				}
+			} else if len <= 32 {
+				std::ptr::copy_nonoverlapping(s, d, 16);
+				std::ptr::copy_nonoverlapping(s.add(len - 16), d.add(len - 16), 16);
+			} else if len <= 64 {
+				std::ptr::copy_nonoverlapping(s, d, 32);
+				std::ptr::copy_nonoverlapping(s.add(len - 32), d.add(len - 32), 32);
+			} else if len <= 128 {
+				std::ptr::copy_nonoverlapping(s, d, 64);
+				std::ptr::copy_nonoverlapping(s.add(len - 64), d.add(len - 64), 64);
+			} else if len <= 256 {
+				std::ptr::copy_nonoverlapping(s, d, 64);
+				std::ptr::copy_nonoverlapping(s.add(64), d.add(64), 64);
+				std::ptr::copy_nonoverlapping(s.add(len - 128), d.add(len - 128), 64);
+				std::ptr::copy_nonoverlapping(s.add(len - 64), d.add(len - 64), 64);
+			} else {
+				std::ptr::copy_nonoverlapping(s, d, len);
+			}
+		}
+	}
+
 	/// Fast path for blocks that fit within the current shard (the common case
-	/// for PyroWave's ~16-128 B blocks). Always inlined so the per-block loop
-	/// avoids an out-of-line call on every block, and copies blocks `<= 128`
-	/// bytes via overlapping fixed-size moves instead of calling glibc `memcpy@PLT`.
+	/// for PyroWave's ~16-256 B blocks). Always inlined so the per-block loop
+	/// avoids an out-of-line call on every block.
 	#[inline(always)]
 	fn write_slice(&mut self, src: &[u8]) {
 		let avail = self.end - self.pos;
@@ -612,27 +647,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			// so `self.pos + len <= self.end <= self.storage.len()`. `src` borrows
 			// PyroWave's mapped bitstream (or a stack header), disjoint from `self.storage`.
 			unsafe {
-				let s = src.as_ptr();
-				let d = self.storage.as_mut_ptr().add(self.pos);
-				if len <= 16 {
-					if len >= 8 {
-						std::ptr::copy_nonoverlapping(s, d, 8);
-						std::ptr::copy_nonoverlapping(s.add(len - 8), d.add(len - 8), 8);
-					} else {
-						std::ptr::copy_nonoverlapping(s, d, len);
-					}
-				} else if len <= 32 {
-					std::ptr::copy_nonoverlapping(s, d, 16);
-					std::ptr::copy_nonoverlapping(s.add(len - 16), d.add(len - 16), 16);
-				} else if len <= 64 {
-					std::ptr::copy_nonoverlapping(s, d, 32);
-					std::ptr::copy_nonoverlapping(s.add(len - 32), d.add(len - 32), 32);
-				} else if len <= 128 {
-					std::ptr::copy_nonoverlapping(s, d, 64);
-					std::ptr::copy_nonoverlapping(s.add(len - 64), d.add(len - 64), 64);
-				} else {
-					std::ptr::copy_nonoverlapping(s, d, len);
-				}
+				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
 			}
 			self.pos += len;
 			return;
@@ -649,7 +664,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			// SAFETY: `self.pos + avail == self.end <= self.storage.len()` and
 			// `src.len() > avail`, disjoint from `self.storage`.
 			unsafe {
-				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
 			}
 			self.pos = self.end;
 			src = &src[avail..];
@@ -669,7 +684,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			let len = src.len();
 			// SAFETY: `len < payload_size`, so `self.pos + len < self.end <= self.storage.len()`.
 			unsafe {
-				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
 			}
 			self.pos += len;
 		}
@@ -829,8 +844,84 @@ pub(crate) fn prepare_pyrowave_mapped(
 		// PyroWave's GPU packer allocates bitstream offsets via `atomicAdd`, so
 		// blocks in `meta` order jump non-sequentially across cold GPU-DMA'd
 		// `CachedHost` memory, and ~70% of 4K `meta` entries have `num_words == 0`.
-		// Keep a 16-entry ring of prefetched active blocks so `meta` is scanned
-		// once while every active block overlaps its cold cache-line fetches.
+		// Skip empty `meta` entries 4-wide with AVX2 and keep a 32-entry prefetch
+		// ring (covering up to 320 B per block) so every active block overlaps
+		// its cold cache-line fetches before `write_slice` reads it.
+		#[cfg(target_arch = "x86_64")]
+		#[target_feature(enable = "avx2")]
+		unsafe fn for_each_active_prefetched_avx2(
+			meta: &[super::pyrowave::RawBitstreamPacket],
+			bitstream: &[u8],
+			mut f: impl FnMut(super::pyrowave::RawBitstreamPacket) -> Result<(), ()>,
+		) -> Result<(), ()> {
+			use std::arch::x86_64::*;
+
+			const WINDOW: usize = 32;
+			let mut ring = [super::pyrowave::RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 0,
+			}; WINDOW];
+			let mut count = 0usize;
+			let mut head = 0usize;
+			let zero = _mm256_setzero_si256();
+
+			macro_rules! push_active {
+				($pkt:expr) => {{
+					let pkt = $pkt;
+					// SAFETY: `MappedPyroWaveFrame` validated every non-zero entry's
+					// `[offset*4 .. (offset+num_words)*4]` lies inside `bitstream`.
+					unsafe {
+						let ptr = bitstream.as_ptr().add(pkt.offset_u32 as usize * 4);
+						_mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+						if pkt.num_words > 16 {
+							_mm_prefetch::<_MM_HINT_T0>(ptr.add(64).cast());
+							if pkt.num_words > 32 {
+								_mm_prefetch::<_MM_HINT_T0>(ptr.add(128).cast());
+								if pkt.num_words > 48 {
+									_mm_prefetch::<_MM_HINT_T0>(ptr.add(192).cast());
+									if pkt.num_words > 64 {
+										_mm_prefetch::<_MM_HINT_T0>(ptr.add(256).cast());
+									}
+								}
+							}
+						}
+					}
+					if count == WINDOW {
+						f(ring[head])?;
+					} else {
+						count += 1;
+					}
+					ring[head] = pkt;
+					head = (head + 1) & (WINDOW - 1);
+				}};
+			}
+
+			let (chunks, remainder) = meta.as_chunks::<4>();
+			for chunk in chunks {
+				// SAFETY: `[RawBitstreamPacket; 4]` is 32 contiguous bytes (`#[repr(C)]`,
+				// two `u32` fields per packet) and `_mm256_loadu_si256` permits any alignment.
+				let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+				let eq = _mm256_cmpeq_epi32(v, zero);
+				// 32-bit lanes 1, 3, 5, 7 are `num_words`. Invert to find active blocks.
+				let mut nz = (!_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0xaa;
+				while nz != 0 {
+					let lane = (nz.trailing_zeros() >> 1) as usize;
+					nz &= nz - 1;
+					push_active!(chunk[lane]);
+				}
+			}
+			for &pkt in remainder {
+				if pkt.num_words != 0 {
+					push_active!(pkt);
+				}
+			}
+			let start = if count == WINDOW { head } else { 0 };
+			for i in 0..count {
+				f(ring[(start + i) & (WINDOW - 1)])?;
+			}
+			Ok(())
+		}
+
 		#[inline(always)]
 		fn for_each_active_prefetched(
 			meta: &[super::pyrowave::RawBitstreamPacket],
@@ -839,7 +930,11 @@ pub(crate) fn prepare_pyrowave_mapped(
 		) -> Result<(), ()> {
 			#[cfg(target_arch = "x86_64")]
 			{
-				const WINDOW: usize = 16;
+				if is_x86_feature_detected!("avx2") {
+					// SAFETY: runtime AVX2 detection succeeded above.
+					return unsafe { for_each_active_prefetched_avx2(meta, bitstream, f) };
+				}
+				const WINDOW: usize = 32;
 				let mut ring = [super::pyrowave::RawBitstreamPacket {
 					offset_u32: 0,
 					num_words: 0,
@@ -857,9 +952,21 @@ pub(crate) fn prepare_pyrowave_mapped(
 						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
 						if pkt.num_words > 16 {
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
-						}
-						if pkt.num_words > 32 {
-							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(128).cast());
+							if pkt.num_words > 32 {
+								std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+									ptr.add(128).cast(),
+								);
+								if pkt.num_words > 48 {
+									std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+										ptr.add(192).cast(),
+									);
+									if pkt.num_words > 64 {
+										std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+											ptr.add(256).cast(),
+										);
+									}
+								}
+							}
 						}
 					}
 					if count == WINDOW {
