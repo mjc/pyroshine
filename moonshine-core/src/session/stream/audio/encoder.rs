@@ -10,9 +10,11 @@ use crate::session::keys::RemoteInputKeyId;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 
+#[cfg(test)]
+use crate::session::stream::audio::DirectSendOutcome;
 use crate::session::stream::audio::pulse_server::AudioFrame;
 use crate::session::stream::audio::{
-	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, DirectAudioTarget, DirectSendOutcome,
+	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, DirectAudioTarget, DirectBatchOutcome,
 	OpusStreamConfig,
 };
 
@@ -250,27 +252,35 @@ impl AudioEncoderInner {
 		let mut base_timestamp = 0u32;
 		// Opus writes into the RTP payload, leaving a full block for CBC padding.
 		let mut packet = [0u8; MAX_SHARD_SIZE];
-		let mut repair_buf = [0u8; MAX_PACKET_SIZE];
+		let mut repair_bufs = [[0u8; MAX_PACKET_SIZE]; NR_PARITY_SHARDS];
 
-		let send_packet = |generation: u64, bytes: &[u8]| -> bool {
-			if let Some(direct) = &direct_target {
-				match direct.try_send(generation, bytes) {
-					DirectSendOutcome::Sent | DirectSendOutcome::Drop => return true,
-					DirectSendOutcome::FallbackChannel => {
-						direct.note_queued();
-					},
+		let send_batch = |generation: u64, packets: &[&[u8]]| -> bool {
+			let fallback_from = if let Some(direct) = &direct_target {
+				match direct.try_send_batch(generation, packets) {
+					DirectBatchOutcome::Sent | DirectBatchOutcome::Drop => return true,
+					DirectBatchOutcome::FallbackFrom(offset) => offset,
+				}
+			} else {
+				0
+			};
+			for &bytes in &packets[fallback_from..] {
+				if let Some(direct) = &direct_target {
+					direct.note_queued();
+				}
+				let sent = packet_tx
+					.blocking_send(AudioPacketMessage::Packet {
+						generation,
+						data: bytes.to_vec(),
+					})
+					.is_ok();
+				if !sent {
+					if let Some(direct) = &direct_target {
+						direct.note_drained();
+					}
+					return false;
 				}
 			}
-			let sent = packet_tx
-				.blocking_send(AudioPacketMessage::Packet {
-					generation,
-					data: bytes.to_vec(),
-				})
-				.is_ok();
-			if !sent && let Some(direct) = &direct_target {
-				direct.note_drained();
-			}
-			sent
+			true
 		};
 
 		while !stop.is_shutdown_triggered() {
@@ -425,17 +435,11 @@ impl AudioEncoderInner {
 			update_parity(&mut parity, column, data);
 			sequence_number = sequence_number.wrapping_add(1);
 
-			if !send_packet(generation, data) {
-				tracing::debug!("Failed to send packet over channel, channel is likely closed.");
-				break;
-			}
-
 			if column == NR_DATA_SHARDS - 1 {
 				let base_sequence = sequence_number.wrapping_sub(NR_DATA_SHARDS as u16);
 				let payload_tail_len = data.len() - RTP_HEADER_SIZE;
 				let repair_len = 24 + payload_tail_len;
-				let mut send_failed = false;
-				for (index, row) in parity.iter().enumerate() {
+				for (index, (row, repair_buf)) in parity.iter().zip(repair_bufs.iter_mut()).enumerate() {
 					// Keep the parity-coded first RTP byte. The remaining fields
 					// describe the repair packet and the block it protects.
 					repair_buf[0] = row[0];
@@ -448,16 +452,17 @@ impl AudioEncoderInner {
 					repair_buf[16..20].copy_from_slice(&base_timestamp.to_be_bytes());
 					repair_buf[20..24].fill(0); // SSRC
 					repair_buf[24..repair_len].copy_from_slice(&row[RTP_HEADER_SIZE..data.len()]);
-
-					if !send_packet(generation, &repair_buf[..repair_len]) {
-						tracing::debug!("Failed to send packet over channel, channel is likely closed.");
-						send_failed = true;
-						break;
-					}
 				}
-				if send_failed {
+				if !send_batch(
+					generation,
+					&[data, &repair_bufs[0][..repair_len], &repair_bufs[1][..repair_len]],
+				) {
+					tracing::debug!("Failed to send packet over channel, channel is likely closed.");
 					break;
 				}
+			} else if !send_batch(generation, &[data]) {
+				tracing::debug!("Failed to send packet over channel, channel is likely closed.");
+				break;
 			}
 
 			// Return the empty frame for recycling.
@@ -1026,6 +1031,19 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(&buf[..len], b"direct-audio");
+
+		// Batched send delivers all datagrams in order via `sendmmsg`.
+		assert_eq!(
+			target.try_send_batch(1, &[b"data-3", b"repair-0", b"repair-1"]),
+			DirectBatchOutcome::Sent
+		);
+		for expected in [&b"data-3"[..], &b"repair-0"[..], &b"repair-1"[..]] {
+			let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(&buf[..len], expected);
+		}
 
 		// Pause clears the target immediately.
 		target.publish(true, true, 1, None);

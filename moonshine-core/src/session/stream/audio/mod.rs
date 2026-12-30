@@ -554,6 +554,127 @@ pub(crate) enum DirectSendOutcome {
 	FallbackChannel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectBatchOutcome {
+	/// Every datagram in the batch went straight out over UDP.
+	Sent,
+	/// Not deliverable (paused, pre-PING, or stale generation) and not a browser session.
+	Drop,
+	/// First `usize` datagrams were sent directly; hand the remaining tail to the async channel.
+	FallbackFrom(usize),
+}
+
+fn encode_sockaddr(addr: std::net::SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+	// SAFETY: zero-initialized `sockaddr_storage` is valid before writing the
+	// address-family-specific `sockaddr_in` or `sockaddr_in6` prefix.
+	let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+	match addr {
+		std::net::SocketAddr::V4(v4) => {
+			let sin = libc::sockaddr_in {
+				sin_family: libc::AF_INET as libc::sa_family_t,
+				sin_port: v4.port().to_be(),
+				sin_addr: libc::in_addr {
+					s_addr: u32::from_ne_bytes(v4.ip().octets()),
+				},
+				sin_zero: [0; 8],
+			};
+			// SAFETY: `sockaddr_storage` has size and alignment >= `sockaddr_in`.
+			unsafe {
+				std::ptr::write((&raw mut storage).cast::<libc::sockaddr_in>(), sin);
+			}
+			(storage, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+		},
+		std::net::SocketAddr::V6(v6) => {
+			let sin6 = libc::sockaddr_in6 {
+				sin6_family: libc::AF_INET6 as libc::sa_family_t,
+				sin6_port: v6.port().to_be(),
+				sin6_flowinfo: v6.flowinfo(),
+				sin6_addr: libc::in6_addr {
+					s6_addr: v6.ip().octets(),
+				},
+				sin6_scope_id: v6.scope_id(),
+			};
+			// SAFETY: `sockaddr_storage` has size and alignment >= `sockaddr_in6`.
+			unsafe {
+				std::ptr::write((&raw mut storage).cast::<libc::sockaddr_in6>(), sin6);
+			}
+			(storage, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+		},
+	}
+}
+
+fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, packets: &[&[u8]]) -> DirectBatchOutcome {
+	use std::os::fd::AsRawFd;
+
+	if packets.is_empty() {
+		return DirectBatchOutcome::Sent;
+	}
+	if packets.len() == 1 {
+		return match socket.send_to(packets[0], addr) {
+			Ok(_) => DirectBatchOutcome::Sent,
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => DirectBatchOutcome::FallbackFrom(0),
+			Err(e) => {
+				tracing::warn!("Failed to send packet to client: {e}");
+				DirectBatchOutcome::Sent
+			},
+		};
+	}
+
+	const MAX_BATCH: usize = 3;
+	debug_assert!(packets.len() <= MAX_BATCH);
+	let (mut storage, addr_len) = encode_sockaddr(addr);
+	let mut iovs = [libc::iovec {
+		iov_base: std::ptr::null_mut(),
+		iov_len: 0,
+	}; MAX_BATCH];
+	// SAFETY: zero-initialized `mmsghdr` is valid before setting `msg_hdr` fields.
+	let mut msgs: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+	let fd = socket.as_raw_fd();
+
+	let mut offset = 0usize;
+	while offset < packets.len() {
+		let chunk = &packets[offset..packets.len().min(offset + MAX_BATCH)];
+		for (i, pkt) in chunk.iter().enumerate() {
+			iovs[i] = libc::iovec {
+				iov_base: pkt.as_ptr().cast_mut().cast(),
+				iov_len: pkt.len(),
+			};
+			msgs[i].msg_hdr.msg_name = (&raw mut storage).cast();
+			msgs[i].msg_hdr.msg_namelen = addr_len;
+			msgs[i].msg_hdr.msg_iov = &raw mut iovs[i];
+			msgs[i].msg_hdr.msg_iovlen = 1;
+			msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
+			msgs[i].msg_hdr.msg_controllen = 0;
+			msgs[i].msg_hdr.msg_flags = 0;
+			msgs[i].msg_len = 0;
+		}
+		loop {
+			// SAFETY: `fd` is a valid non-blocking UDP socket; `msgs[..chunk.len()]`,
+			// `iovs[..chunk.len()]`, `storage`, and every packet slice remain valid
+			// for the duration of the syscall and are not aliased mutably.
+			let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), chunk.len() as libc::c_uint, libc::MSG_DONTWAIT) };
+			if rc >= 0 {
+				let sent = rc as usize;
+				offset += sent;
+				if sent < chunk.len() {
+					return DirectBatchOutcome::FallbackFrom(offset);
+				}
+				break;
+			}
+			let err = std::io::Error::last_os_error();
+			if err.kind() == std::io::ErrorKind::Interrupted {
+				continue;
+			}
+			if err.kind() == std::io::ErrorKind::WouldBlock {
+				return DirectBatchOutcome::FallbackFrom(offset);
+			}
+			tracing::warn!("Failed to send packet batch to client: {err}");
+			return DirectBatchOutcome::Sent;
+		}
+	}
+	DirectBatchOutcome::Sent
+}
+
 impl DirectAudioTarget {
 	pub(crate) fn from_tokio(
 		socket: &impl std::os::fd::AsFd,
@@ -610,43 +731,42 @@ impl DirectAudioTarget {
 		}
 	}
 
+	#[cfg(test)]
 	pub(crate) fn try_send(&self, generation: u64, data: &[u8]) -> DirectSendOutcome {
+		match self.try_send_batch(generation, &[data]) {
+			DirectBatchOutcome::Sent => DirectSendOutcome::Sent,
+			DirectBatchOutcome::Drop => DirectSendOutcome::Drop,
+			DirectBatchOutcome::FallbackFrom(_) => DirectSendOutcome::FallbackChannel,
+		}
+	}
+
+	pub(crate) fn try_send_batch(&self, generation: u64, packets: &[&[u8]]) -> DirectBatchOutcome {
 		{
 			let auth = self.authorization.borrow();
 			if auth.generation() != generation {
-				return DirectSendOutcome::Drop;
+				return DirectBatchOutcome::Drop;
 			}
 			if auth.browser().is_some() {
-				return DirectSendOutcome::FallbackChannel;
+				return DirectBatchOutcome::FallbackFrom(0);
 			}
 		}
 		if self.active_generation.load(std::sync::atomic::Ordering::Acquire) != generation {
-			return DirectSendOutcome::Drop;
+			return DirectBatchOutcome::Drop;
 		}
 		if self.queued_backlog.load(std::sync::atomic::Ordering::Acquire) > 0 {
-			return DirectSendOutcome::FallbackChannel;
+			return DirectBatchOutcome::FallbackFrom(0);
 		}
-		// Hold the endpoint lock across the non-blocking `send_to` so
+		// Hold the endpoint lock across the non-blocking send so
 		// `publish(..., paused = true, ...)` cannot acknowledge Pause until any
 		// in-flight direct send to the old endpoint has completed.
 		let endpoint = self.endpoint.lock().unwrap();
 		let Some((endpoint_gen, addr)) = *endpoint else {
-			return DirectSendOutcome::Drop;
+			return DirectBatchOutcome::Drop;
 		};
 		if endpoint_gen != generation {
-			return DirectSendOutcome::Drop;
+			return DirectBatchOutcome::Drop;
 		}
-		match self.socket.send_to(data, addr) {
-			Ok(_) => DirectSendOutcome::Sent,
-			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-				drop(endpoint);
-				DirectSendOutcome::FallbackChannel
-			},
-			Err(e) => {
-				tracing::warn!("Failed to send packet to client: {e}");
-				DirectSendOutcome::Sent
-			},
-		}
+		send_udp_batch(&self.socket, addr, packets)
 	}
 }
 
