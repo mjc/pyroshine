@@ -887,96 +887,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 				Ok(())
 			}
 		}
-		if record_mode && let Some(contiguous) = mapped.contiguous_payload() {
-			// PyroWave's GPU packer (`block_packing.comp`) indexes `meta` by
-			// `block_index` and assigns strictly disjoint word slices starting at
-			// offset 0 via `atomicAdd`. Emit only the tiny `coarse` prefix
-			// (`block_index < coarse`) from `meta[..coarse]`, then sweep
-			// `contiguous` once linearly for all detail blocks, skipping coarse
-			// holes and coalescing adjacent detail blocks into large sequential
-			// copies so the hardware prefetcher runs at full bandwidth instead of
-			// gathering thousands of random small blocks from cold GPU memory.
-			let mut frame_offset = 8usize;
-			let coarse_limit = coarse.min(meta.len());
-			let mut coarse_count = 0usize;
-			for &pkt in &meta[..coarse_limit] {
-				if pkt.num_words == 0 {
-					continue;
-				}
-				let start = pkt.offset_u32 as usize * 4;
-				let len = pkt.num_words as usize * 4;
-				debug_assert!(len >= 8 && start + len <= contiguous.len());
-				let block = &contiguous[start..start + len];
-				let header_u64 = u64::from_le_bytes(block[0..8].try_into().unwrap());
-				let w0 = header_u64 as u32;
-				let w1 = (header_u64 >> 32) as u32;
-				let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
-				if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes != len || (w1 >> 8) as usize >= coarse {
-					return Err(());
-				}
-				if writer.at_shard_boundary() {
-					writer.mark_current_shard_record_start();
-				}
-				writer.write_slice(block);
-				frame_offset += len;
-				critical_end = frame_offset;
-				coarse_count += 1;
-			}
-			let coarse_bytes = frame_offset - 8;
-
-			let mut offset = 0usize;
-			let mut run_start = 0usize;
-			let mut run_len = 0usize;
-			let mut next_boundary = (VIDEO_FRAME_HEADER_SIZE + frame_offset).div_ceil(requested_shard_payload_size)
-				* requested_shard_payload_size;
-			let mut coarse_seen = 0usize;
-			let mut coarse_bytes_seen = 0usize;
-			while offset < contiguous.len() {
-				if contiguous.len() - offset < 8 {
-					return Err(());
-				}
-				let header_u64 = u64::from_le_bytes(contiguous[offset..offset + 8].try_into().unwrap());
-				let w0 = header_u64 as u32;
-				let w1 = (header_u64 >> 32) as u32;
-				let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
-				if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes > contiguous.len() - offset {
-					return Err(());
-				}
-				if ((w1 >> 8) as usize) < coarse {
-					if run_len != 0 {
-						writer.write_slice(&contiguous[run_start..run_start + run_len]);
-						run_len = 0;
-					}
-					coarse_seen += 1;
-					coarse_bytes_seen += rec_bytes;
-				} else {
-					let stream_pos = VIDEO_FRAME_HEADER_SIZE + frame_offset;
-					while next_boundary < stream_pos {
-						next_boundary += requested_shard_payload_size;
-					}
-					if stream_pos == next_boundary {
-						if run_len != 0 {
-							writer.write_slice(&contiguous[run_start..run_start + run_len]);
-							run_len = 0;
-						}
-						writer.mark_current_shard_record_start();
-						next_boundary += requested_shard_payload_size;
-					}
-					if run_len == 0 {
-						run_start = offset;
-					}
-					run_len += rec_bytes;
-					frame_offset += rec_bytes;
-				}
-				offset += rec_bytes;
-			}
-			if run_len != 0 {
-				writer.write_slice(&contiguous[run_start..run_start + run_len]);
-			}
-			if coarse_seen != coarse_count || coarse_bytes_seen != coarse_bytes || frame_offset != encoded_bytes {
-				return Err(());
-			}
-		} else if record_mode {
+		if record_mode {
 			let mut frame_offset = 8usize;
 			for_each_active_prefetched(meta, bitstream, |pkt| {
 				let start = pkt.offset_u32 as usize * 4;
@@ -2844,43 +2755,14 @@ mod tests {
 				assert_eq!(mapped_seq, ref_seq);
 				assert_eq!(actual_native.as_bytes(), expected_native.as_bytes());
 
-				// On contiguous GPU frames, RecordFramed emits coarse blocks in meta order
-				// followed by detail blocks in sequential GPU-allocation order, with exact
-				// critical_packets and shard-boundary record-start flags.
-				let record_ordered_frame = {
-					let mut frame = Vec::with_capacity(meta_ordered_frame.len());
-					frame.extend_from_slice(mapped.header());
-					let seq_a = u32::from_le_bytes(mapped.header()[0..4].try_into().unwrap());
-					let blocks_dim = |extent: usize| ((extent.div_ceil(32) * 32).max(128) >> 5).div_ceil(32);
-					let coarse = blocks_dim((seq_a & 0x3fff) as usize + 1)
-						* blocks_dim(((seq_a >> 14) & 0x3fff) as usize + 1)
-						* 12;
-					for pkt in mapped.meta().iter().take(coarse) {
-						if pkt.num_words != 0 {
-							let s = pkt.offset_u32 as usize * 4;
-							let l = pkt.num_words as usize * 4;
-							frame.extend_from_slice(&bitstream[s..s + l]);
-						}
-					}
-					let mut off = 0usize;
-					while off < payload_bytes {
-						let w0 = u32::from_le_bytes(bitstream[off..off + 4].try_into().unwrap());
-						let w1 = u32::from_le_bytes(bitstream[off + 4..off + 8].try_into().unwrap());
-						let len = ((w0 >> 16) & 0xfff) as usize * 4;
-						if (w1 >> 8) as usize >= coarse {
-							frame.extend_from_slice(&bitstream[off..off + len]);
-						}
-						off += len;
-					}
-					frame
-				};
+				// RecordFramed keeps meta order and record-start flags even on contiguous GPU frames.
 				let mut ref_record = packetizer_with(encrypt);
 				ref_record.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
 				ref_record.set_fec_layout(layout);
 				let mut ref_rec_seq = 100;
 				let expected_record = ref_record
 					.packetize(
-						&record_ordered_frame,
+						&meta_ordered_frame,
 						FrameType::Key,
 						packet_size,
 						0,
