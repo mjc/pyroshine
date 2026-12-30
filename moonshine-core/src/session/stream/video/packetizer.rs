@@ -829,49 +829,67 @@ pub(crate) fn prepare_pyrowave_mapped(
 		// PyroWave's GPU packer allocates bitstream offsets via `atomicAdd`, so
 		// blocks in `meta` order jump non-sequentially across cold GPU-DMA'd
 		// `CachedHost` memory, and ~70% of 4K `meta` entries have `num_words == 0`.
-		// Keep a sliding cursor `PREFETCH_ACTIVE` non-zero blocks ahead so every
-		// active block overlaps its cold cache-line fetches instead of probing a
-		// fixed sparse offset that usually lands on an empty entry.
-		#[cfg(target_arch = "x86_64")]
-		const PREFETCH_ACTIVE: usize = 16;
-		#[cfg(target_arch = "x86_64")]
+		// Keep a 16-entry ring of prefetched active blocks so `meta` is scanned
+		// once while every active block overlaps its cold cache-line fetches.
 		#[inline(always)]
-		fn prefetch_next_active(meta: &[super::pyrowave::RawBitstreamPacket], bitstream: &[u8], pf_idx: &mut usize) {
-			while *pf_idx < meta.len() {
-				let ahead = meta[*pf_idx];
-				*pf_idx += 1;
-				if ahead.num_words != 0 {
-					let ahead_off = ahead.offset_u32 as usize * 4;
+		fn for_each_active_prefetched(
+			meta: &[super::pyrowave::RawBitstreamPacket],
+			bitstream: &[u8],
+			mut f: impl FnMut(super::pyrowave::RawBitstreamPacket) -> Result<(), ()>,
+		) -> Result<(), ()> {
+			#[cfg(target_arch = "x86_64")]
+			{
+				const WINDOW: usize = 16;
+				let mut ring = [super::pyrowave::RawBitstreamPacket {
+					offset_u32: 0,
+					num_words: 0,
+				}; WINDOW];
+				let mut count = 0usize;
+				let mut head = 0usize;
+				for &pkt in meta {
+					if pkt.num_words == 0 {
+						continue;
+					}
 					// SAFETY: `MappedPyroWaveFrame` validated every non-zero entry's
 					// `[offset*4 .. (offset+num_words)*4]` lies inside `bitstream`.
 					unsafe {
-						let ptr = bitstream.as_ptr().add(ahead_off);
+						let ptr = bitstream.as_ptr().add(pkt.offset_u32 as usize * 4);
 						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
-						if ahead.num_words > 16 {
+						if pkt.num_words > 16 {
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
 						}
-						if ahead.num_words > 32 {
+						if pkt.num_words > 32 {
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(128).cast());
 						}
 					}
-					break;
+					if count == WINDOW {
+						f(ring[head])?;
+					} else {
+						count += 1;
+					}
+					ring[head] = pkt;
+					head = (head + 1) & (WINDOW - 1);
 				}
+				let start = if count == WINDOW { head } else { 0 };
+				for i in 0..count {
+					f(ring[(start + i) & (WINDOW - 1)])?;
+				}
+				Ok(())
+			}
+			#[cfg(not(target_arch = "x86_64"))]
+			{
+				let _ = bitstream;
+				for &pkt in meta {
+					if pkt.num_words != 0 {
+						f(pkt)?;
+					}
+				}
+				Ok(())
 			}
 		}
 		if record_mode {
 			let mut frame_offset = 8usize;
-			#[cfg(target_arch = "x86_64")]
-			let mut pf_idx = 0usize;
-			#[cfg(target_arch = "x86_64")]
-			for _ in 0..PREFETCH_ACTIVE {
-				prefetch_next_active(meta, bitstream, &mut pf_idx);
-			}
-			for pkt in meta {
-				if pkt.num_words == 0 {
-					continue;
-				}
-				#[cfg(target_arch = "x86_64")]
-				prefetch_next_active(meta, bitstream, &mut pf_idx);
+			for_each_active_prefetched(meta, bitstream, |pkt| {
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
 				debug_assert!(len >= 8 && start + len <= bitstream.len());
@@ -895,7 +913,8 @@ pub(crate) fn prepare_pyrowave_mapped(
 				}
 				writer.write_slice(block);
 				frame_offset += len;
-			}
+				Ok(())
+			})?;
 		} else if pyrowave_dialect == Some(PyroWaveDialect::NativeWireV1)
 			&& let Some(contiguous) = mapped.contiguous_payload()
 		{
@@ -908,22 +927,12 @@ pub(crate) fn prepare_pyrowave_mapped(
 			// random gathers across cold `CachedHost` memory.
 			writer.write_slice(contiguous);
 		} else {
-			#[cfg(target_arch = "x86_64")]
-			let mut pf_idx = 0usize;
-			#[cfg(target_arch = "x86_64")]
-			for _ in 0..PREFETCH_ACTIVE {
-				prefetch_next_active(meta, bitstream, &mut pf_idx);
-			}
-			for pkt in meta {
-				if pkt.num_words == 0 {
-					continue;
-				}
-				#[cfg(target_arch = "x86_64")]
-				prefetch_next_active(meta, bitstream, &mut pf_idx);
+			for_each_active_prefetched(meta, bitstream, |pkt| {
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
 				writer.write_slice(&bitstream[start..start + len]);
-			}
+				Ok(())
+			})?;
 		}
 		writer.finish();
 	}
