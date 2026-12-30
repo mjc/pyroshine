@@ -454,15 +454,15 @@ impl GpuProbe {
 		// The sandbox's processes run below Pyroshine's own (in its cgroup, or a delegated one
 		// below it), so they are taken out of Pyroshine's group.
 		let application = crate::session::application::application_pids();
+		let mut own = gpu_sensors::own_processes();
+		own.retain(|pid| application.binary_search(pid).is_err());
 		if !application.is_empty() {
 			groups.push(ProcessGroup {
 				role: "application",
 				label: self.application_label.clone(),
-				pids: application.clone(),
+				pids: application,
 			});
 		}
-		let mut own = gpu_sensors::own_processes();
-		own.retain(|pid| application.binary_search(pid).is_err());
 		groups.push(ProcessGroup {
 			role: "pyroshine",
 			label: "Pyroshine".into(),
