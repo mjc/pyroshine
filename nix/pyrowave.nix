@@ -40,6 +40,7 @@ stdenv.mkDerivation {
     "granite-sdr-normalization.patch"
     "granite-scaler-overlay.patch"
     "granite-sdr-reference-white-203.patch"
+    "granite-cache-format-properties.patch"
   ];
 
   nativeBuildInputs = [
