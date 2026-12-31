@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0025).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0027).
 
 ## Changes from upstream
 
@@ -49,6 +49,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0024-granite-cache-format-properties.patch` | Add `granite-cache-format-properties.patch` to cache static `vkGetPhysicalDeviceFormatProperties2` (when `pNext == nullptr`) and external-memory `vkGetPhysicalDeviceImageFormatProperties2` results inside Granite `Vulkan::Device` (bounded at 256 entries per cache, protected by a dedicated mutex released during driver queries). | Eliminates repeated per-frame format queries during DMA-BUF import (`pyrowave_image_create`): 100% of steady-state RADV temporary allocations (~3,438 per 15 s / ~240/s) and ~0.85% of benchmark CPU (~1.7% of production threads) at 4K120 HDR. Host code only; no shader changes. |
 | `0025-encoder-coarse-first-record-info.patch` | Split `block_packing.comp` into coarse-first (`level == 4`) and detail (`level 3..0`) dispatches separated by a compute barrier, emit a GPU-written `record_info` header (`coarse_words`, `total_words`, `non_zero_blocks`) and 1-bit-per-word record-start bitmask in `RecordInfo` (binding 7), and add C API 1.2.0 `pyrowave_encoder_get_mapped_record_frame`. | Lets `RecordFramed` and `NativeWireV1` packetize directly with one sequential `memcpy`, O(1) `critical_packets`, and zero `meta` table scan or per-block header walks across cold GPU-DMA'd memory while keeping the bitstream and decoder 100% compatible. |
 | `0026-shaders-regenerate-slangmosh.patch` | Regenerate `shaders/slangmosh.hpp` once at the end of the series for the shader changes in `0012`, `0016`–`0023`, and `0025` (matching `slangmosh.sh`). | Keeps shader patches reviewable without duplicating the generated SPIR-V header diff in every patch; reconstructed output is byte-for-byte identical. |
+| `0027-granite-disable-bda-for-video.patch` | Add `granite-disable-bda-for-video.patch` to disable `bufferDeviceAddress`, `descriptorIndexing`, `descriptorBuffer`, and `descriptorHeap` (and their `vk12_features` / extension sub-bits) when `CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT` is set. | PyroWave uses standard descriptor sets and never uses BDA or bindless descriptors; disabling them removes `SHADER_DEVICE_ADDRESS` tags from internal allocations and enables per-CS DMA-BUF BO tracking in patched RADV so cached imports stay out of `global_bo_list`. Host code only; no shader changes. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the

@@ -1,0 +1,86 @@
+From 4d14b50857808b9b7238df6c866beb973c1aeca4 Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Wed, 30 Dec 2026 21:19:19 -0700
+Subject: [PATCH] Disable BDA and bindless features on video-only Granite
+ devices
+
+PyroWave uses standard descriptor sets and never uses bufferDeviceAddress,
+descriptorIndexing, descriptorBuffer, or descriptorHeap. Disabling them
+under CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT stops Granite from
+tagging every internal allocation with SHADER_DEVICE_ADDRESS bits and lets
+RADV track dedicated SAMPLED DMA-BUF imports per command buffer instead of
+adding them to global_bo_list.
+---
+ checkout_granite.sh                         |  2 +-
+ patches/granite-disable-bda-for-video.patch | 47 +++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+ create mode 100644 patches/granite-disable-bda-for-video.patch
+
+diff --git a/checkout_granite.sh b/checkout_granite.sh
+index f4b6967..e3c1f2c 100755
+--- a/checkout_granite.sh
++++ b/checkout_granite.sh
+@@ -36,6 +36,6 @@ update third_party/khronos/vulkan-headers
+ # a/Granite/): run from this directory, git apply would resolve their paths
+ # against any work tree this directory is nested in and skip the files.
+ git checkout -- .
+-for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch; do
++for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch granite-disable-bda-for-video.patch; do
+ 	git apply -p2 "../patches/$name" || exit 1
+ done
+diff --git a/patches/granite-disable-bda-for-video.patch b/patches/granite-disable-bda-for-video.patch
+new file mode 100644
+index 0000000..ad89bb7
+--- /dev/null
++++ b/patches/granite-disable-bda-for-video.patch
+@@ -0,0 +1,47 @@
++diff --git a/Granite/vulkan/context.cpp b/Granite/vulkan/context.cpp
++index ad9e9c8..bc90a73 100644
++--- a/Granite/vulkan/context.cpp
+++++ b/Granite/vulkan/context.cpp
++@@ -2081,6 +2081,42 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
++ 	ext.buffer_device_address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
++ 	ext.vk12_features.imagelessFramebuffer = VK_FALSE;
++ 
+++	// Video-only devices (PyroWave) use standard descriptor sets and never use
+++	// BDA, descriptor indexing/bindless, descriptor buffers, or descriptor heaps.
+++	// Keeping them disabled avoids attaching SHADER_DEVICE_ADDRESS bits to every
+++	// internal allocation and lets RADV keep imported DMA-BUFs out of global_bo_list.
+++	if ((flags & CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT) != 0)
+++	{
+++		ext.vk12_features.bufferDeviceAddress = VK_FALSE;
+++		ext.vk12_features.descriptorIndexing = VK_FALSE;
+++		ext.vk12_features.descriptorBindingUniformBufferUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
+++		ext.vk12_features.descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
+++		ext.vk12_features.descriptorBindingPartiallyBound = VK_FALSE;
+++		ext.vk12_features.descriptorBindingVariableDescriptorCount = VK_FALSE;
+++		ext.vk12_features.runtimeDescriptorArray = VK_FALSE;
+++
+++		ext.buffer_device_address_features.bufferDeviceAddress = VK_FALSE;
+++
+++		ext.descriptor_indexing_features.descriptorBindingUniformBufferUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingUniformTexelBufferUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingPartiallyBound = VK_FALSE;
+++		ext.descriptor_indexing_features.descriptorBindingVariableDescriptorCount = VK_FALSE;
+++		ext.descriptor_indexing_features.runtimeDescriptorArray = VK_FALSE;
+++
+++		ext.descriptor_buffer_features.descriptorBuffer = VK_FALSE;
+++		ext.descriptor_heap_features.descriptorHeap = VK_FALSE;
+++	}
+++
++ 	ext.vk13_features.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
++ 	ext.vk13_features.inlineUniformBlock = VK_FALSE;
++ 	ext.vk13_features.privateData = VK_FALSE;
+-- 
+2.56.1
+

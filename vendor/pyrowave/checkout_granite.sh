@@ -36,6 +36,6 @@ update third_party/khronos/vulkan-headers
 # a/Granite/): run from this directory, git apply would resolve their paths
 # against any work tree this directory is nested in and skip the files.
 git checkout -- .
-for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch; do
+for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch granite-disable-bda-for-video.patch; do
 	git apply -p2 "../patches/$name" || exit 1
 done

@@ -7,7 +7,7 @@
 //! package definition still builds and pins the vendored source.
 
 use std::ffi::{CStr, c_void};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
@@ -1019,6 +1019,130 @@ struct ImportedImage {
 	handle: ImageHandle,
 }
 
+struct CachedImageEntry<T> {
+	value: T,
+	identity_fd: OwnedFd,
+	width: u32,
+	height: u32,
+	format: vk::Format,
+	modifier: u64,
+	layouts: [(u32, u32); 4],
+	plane_count: usize,
+	last_used: Instant,
+}
+
+impl<T> CachedImageEntry<T> {
+	fn matches(&self, desc: &DmabufDesc<'_>, format: vk::Format) -> bool {
+		if self.width != desc.width
+			|| self.height != desc.height
+			|| self.format != format
+			|| self.modifier != desc.modifier
+			|| self.plane_count != desc.plane_count
+		{
+			return false;
+		}
+		for (i, &(_, offset, stride)) in desc.planes().iter().enumerate() {
+			if self.layouts[i] != (offset, stride) {
+				return false;
+			}
+		}
+		desc.planes()
+			.first()
+			.is_some_and(|&(fd, _, _)| same_buffer(self.identity_fd.as_fd(), fd))
+	}
+}
+
+/// Bounded DMA-BUF import cache, opt-in via `MOONSHINE_PYROWAVE_IMAGE_CACHE=1`.
+///
+/// Only safe when the Vulkan ICD keeps dedicated `SAMPLED` DMA-BUF imports out
+/// of `global_bo_list` (patched RADV + Granite patch 0027); otherwise idle
+/// cached swapchain buffers stall encodes via implicit sync (see commit
+/// `97fe6b6d`). Entries are exclusively taken out while in flight so a
+/// `SourceAccess::Unknown` failure retains only the referenced imports.
+struct ImageCache<T> {
+	entries: Vec<CachedImageEntry<T>>,
+	calls_since_sweep: u32,
+	hits: u64,
+	misses: u64,
+	evicts: u64,
+}
+
+impl<T> ImageCache<T> {
+	const MAX_ENTRIES: usize = 16;
+	const TTL: Duration = Duration::from_secs(5);
+	const SWEEP_INTERVAL: u32 = 60;
+
+	fn new() -> Self {
+		Self {
+			entries: Vec::with_capacity(Self::MAX_ENTRIES),
+			calls_since_sweep: 0,
+			hits: 0,
+			misses: 0,
+			evicts: 0,
+		}
+	}
+
+	fn sweep(&mut self, now: Instant) {
+		let before = self.entries.len();
+		self.entries
+			.retain(|entry| now.saturating_duration_since(entry.last_used) <= Self::TTL);
+		self.evicts += (before - self.entries.len()) as u64;
+	}
+
+	fn take_matching(
+		&mut self,
+		desc: &DmabufDesc<'_>,
+		format: vk::Format,
+		now: Instant,
+	) -> Option<CachedImageEntry<T>> {
+		self.calls_since_sweep += 1;
+		if self.calls_since_sweep >= Self::SWEEP_INTERVAL {
+			self.calls_since_sweep = 0;
+			self.sweep(now);
+		}
+		if let Some(pos) = self.entries.iter().position(|entry| entry.matches(desc, format)) {
+			self.hits += 1;
+			Some(self.entries.swap_remove(pos))
+		} else {
+			self.misses += 1;
+			None
+		}
+	}
+
+	fn put(&mut self, mut entry: CachedImageEntry<T>, now: Instant) {
+		entry.last_used = now;
+		if self.entries.len() >= Self::MAX_ENTRIES
+			&& let Some((oldest_idx, _)) = self
+				.entries
+				.iter()
+				.enumerate()
+				.min_by_key(|(_, existing)| existing.last_used)
+		{
+			self.entries.swap_remove(oldest_idx);
+			self.evicts += 1;
+		}
+		self.entries.push(entry);
+	}
+}
+
+enum InFlightImage {
+	Uncached(ImportedImage),
+	Cached(CachedImageEntry<(ImportedImage, ImageView)>),
+}
+
+impl InFlightImage {
+	fn into_imported(self) -> ImportedImage {
+		match self {
+			Self::Uncached(image) => image,
+			Self::Cached(entry) => entry.value.0,
+		}
+	}
+}
+
+fn image_cache_enabled() -> bool {
+	std::env::var_os("MOONSHINE_PYROWAVE_IMAGE_CACHE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// A DMA-BUF to import: a frame's source or a late-composition layer. The
 /// borrowed descriptors stay open for the borrow (owned by the frame).
 struct DmabufDesc<'a> {
@@ -1129,6 +1253,8 @@ pub(crate) struct PyroWaveEncoder {
 	maximum_frame_bytes: usize,
 	/// Per-frame DMA-BUF imports performed in the current diagnostic window.
 	imports_this_window: u64,
+	/// Optional bounded swapchain import cache (`MOONSHINE_PYROWAVE_IMAGE_CACHE=1`).
+	image_cache: Option<ImageCache<(ImportedImage, ImageView)>>,
 	/// Imports held only after a `SourceAccess::Unknown` failure (device loss)
 	/// so they are not destroyed while GPU work might still reference them.
 	retained_on_unknown: Vec<ImportedImage>,
@@ -1251,6 +1377,12 @@ impl PyroWaveEncoder {
 			unsafe { (device.api.destroy_encoder)(handle) };
 			return Err(error);
 		}
+		let image_cache = if image_cache_enabled() {
+			tracing::info!("PyroWave DMA-BUF image cache enabled (MOONSHINE_PYROWAVE_IMAGE_CACHE)");
+			Some(ImageCache::new())
+		} else {
+			None
+		};
 		Ok(Self {
 			device,
 			handle,
@@ -1259,6 +1391,7 @@ impl PyroWaveEncoder {
 			visible_height: height,
 			maximum_frame_bytes,
 			imports_this_window: 0,
+			image_cache,
 			retained_on_unknown: Vec::new(),
 			consecutive_near_limit_frames: 0,
 			last_limit_warning: None,
@@ -1553,6 +1686,86 @@ impl PyroWaveEncoder {
 		Some(mapped)
 	}
 
+	fn acquire_image(
+		device: &Rc<Device>,
+		cache: &mut Option<ImageCache<(ImportedImage, ImageView)>>,
+		imports_this_window: &mut u64,
+		desc: &DmabufDesc<'_>,
+	) -> Result<(InFlightImage, ImageView), EncodeFailure> {
+		if let Some(cache) = cache.as_mut() {
+			let format = drm_fourcc_to_vk(desc.fourcc).map_err(|message| {
+				EncodeFailure::new(
+					EncodeStage::Import,
+					Recovery::DropFrame,
+					SourceAccess::NotSubmitted,
+					message,
+				)
+			})?;
+			let now = Instant::now();
+			if let Some(entry) = cache.take_matching(desc, format, now) {
+				let view = entry.value.1;
+				return Ok((InFlightImage::Cached(entry), view));
+			}
+			let first_fd = desc.planes().first().map(|&(fd, _, _)| fd).ok_or_else(|| {
+				EncodeFailure::new(
+					EncodeStage::Import,
+					Recovery::DropFrame,
+					SourceAccess::NotSubmitted,
+					"compositor exported a DMA-BUF without planes",
+				)
+			})?;
+			let identity_fd = first_fd.try_clone_to_owned().map_err(|e| {
+				EncodeFailure::new(
+					EncodeStage::Import,
+					Recovery::DropFrame,
+					SourceAccess::NotSubmitted,
+					format!("duplicating DMA-BUF identity fd: {e}"),
+				)
+			})?;
+			let (image, view) = Self::import_image(device, desc)?;
+			*imports_this_window += 1;
+			let mut layouts = [(0u32, 0u32); 4];
+			for (dst, &(_, offset, stride)) in layouts.iter_mut().zip(desc.planes()) {
+				*dst = (offset, stride);
+			}
+			let entry = CachedImageEntry {
+				value: (image, view),
+				identity_fd,
+				width: desc.width,
+				height: desc.height,
+				format,
+				modifier: desc.modifier,
+				layouts,
+				plane_count: desc.plane_count,
+				last_used: now,
+			};
+			return Ok((InFlightImage::Cached(entry), view));
+		}
+		let (image, view) = Self::import_image(device, desc)?;
+		*imports_this_window += 1;
+		Ok((InFlightImage::Uncached(image), view))
+	}
+
+	fn finish_in_flight(
+		image_cache: &mut Option<ImageCache<(ImportedImage, ImageView)>>,
+		retained_on_unknown: &mut Vec<ImportedImage>,
+		in_flight: [Option<InFlightImage>; 1 + MAX_OVERLAYS],
+		retain: bool,
+	) {
+		if retain {
+			retained_on_unknown.extend(in_flight.into_iter().flatten().map(InFlightImage::into_imported));
+			return;
+		}
+		if let Some(cache) = image_cache.as_mut() {
+			let now = Instant::now();
+			for item in in_flight.into_iter().flatten() {
+				if let InFlightImage::Cached(entry) = item {
+					cache.put(entry, now);
+				}
+			}
+		}
+	}
+
 	/// Encode one frame and borrow its persistently mapped raw bitstream for
 	/// single-copy packetization directly into network shard storage.
 	///
@@ -1578,7 +1791,7 @@ impl PyroWaveEncoder {
 			}
 			self.scaling_logged = true;
 		}
-		let mut imported_images: [Option<ImportedImage>; 1 + MAX_OVERLAYS] = [const { None }; 1 + MAX_OVERLAYS];
+		let mut imported_images: [Option<InFlightImage>; 1 + MAX_OVERLAYS] = [const { None }; 1 + MAX_OVERLAYS];
 		let (source_image, view) = DmabufDesc::from_frame(frame)
 			.ok_or_else(|| {
 				EncodeFailure::new(
@@ -1588,9 +1801,15 @@ impl PyroWaveEncoder {
 					"compositor exported a DMA-BUF without planes",
 				)
 			})
-			.and_then(|desc| Self::import_image(&self.device, &desc))?;
+			.and_then(|desc| {
+				Self::acquire_image(
+					&self.device,
+					&mut self.image_cache,
+					&mut self.imports_this_window,
+					&desc,
+				)
+			})?;
 		imported_images[0] = Some(source_image);
-		self.imports_this_window += 1;
 		let mut imported_count = 1usize;
 		let imported = std::time::Instant::now();
 		let input_color_space = match frame.color_space {
@@ -1679,18 +1898,42 @@ impl PyroWaveEncoder {
 					(true, ImageView::default(), false)
 				},
 				OverlayContent::Dmabuf { dmabuf, opaque } => {
-					let desc = DmabufDesc::from_dmabuf(dmabuf).ok_or_else(|| {
-						EncodeFailure::new(
-							EncodeStage::Import,
-							Recovery::DropFrame,
-							SourceAccess::NotSubmitted,
-							"overlay DMA-BUF has no planes",
-						)
-					})?;
-					let (overlay_image, overlay_view) = Self::import_image(&self.device, &desc)?;
+					let desc = match DmabufDesc::from_dmabuf(dmabuf) {
+						Some(desc) => desc,
+						None => {
+							Self::finish_in_flight(
+								&mut self.image_cache,
+								&mut self.retained_on_unknown,
+								imported_images,
+								false,
+							);
+							return Err(EncodeFailure::new(
+								EncodeStage::Import,
+								Recovery::DropFrame,
+								SourceAccess::NotSubmitted,
+								"overlay DMA-BUF has no planes",
+							));
+						},
+					};
+					let (overlay_image, overlay_view) = match Self::acquire_image(
+						&self.device,
+						&mut self.image_cache,
+						&mut self.imports_this_window,
+						&desc,
+					) {
+						Ok(ok) => ok,
+						Err(err) => {
+							Self::finish_in_flight(
+								&mut self.image_cache,
+								&mut self.retained_on_unknown,
+								imported_images,
+								false,
+							);
+							return Err(err);
+						},
+					};
 					imported_images[imported_count] = Some(overlay_image);
 					imported_count += 1;
-					self.imports_this_window += 1;
 					(false, overlay_view, *opaque)
 				},
 			};
@@ -1744,9 +1987,12 @@ impl PyroWaveEncoder {
 			"submitting the PyroWave GPU encode",
 		);
 		if let Err(err) = submit_result {
-			if !err.releases_source() {
-				self.retained_on_unknown.extend(imported_images.into_iter().flatten());
-			}
+			Self::finish_in_flight(
+				&mut self.image_cache,
+				&mut self.retained_on_unknown,
+				imported_images,
+				!err.releases_source(),
+			);
 			reconcile_last_mapped_after_submit_error(&mut self.last_mapped, || {
 				Self::probe_mapped_buffers(&self.device, self.handle)
 			});
@@ -1773,16 +2019,24 @@ impl PyroWaveEncoder {
 		) {
 			Ok(ok) => ok,
 			Err(err) => {
-				if !err.releases_source() {
-					self.retained_on_unknown.extend(imported_images.into_iter().flatten());
-				}
+				Self::finish_in_flight(
+					&mut self.image_cache,
+					&mut self.retained_on_unknown,
+					imported_images,
+					!err.releases_source(),
+				);
 				return Err(err);
 			},
 		};
-		// The GPU fence has signaled (`read_mapped_raw` succeeded), so release
-		// this frame's imported DMA-BUFs immediately instead of keeping them in
-		// RADV's device-wide BO list across frames.
-		drop(imported_images);
+		// The GPU fence has signaled (`read_mapped_raw` succeeded): return
+		// cached entries (when opt-in is enabled for patched RADV) or drop
+		// per-frame imports immediately.
+		Self::finish_in_flight(
+			&mut self.image_cache,
+			&mut self.retained_on_unknown,
+			imported_images,
+			false,
+		);
 		let total_bytes = mapped.total_bytes();
 		let encode_wait = mapped.encode_wait;
 		if total_bytes.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {
@@ -1827,8 +2081,21 @@ impl PyroWaveEncoder {
 			);
 		}
 		let imports = std::mem::take(&mut self.imports_this_window);
+		let (cache_hits, cache_misses, cache_evicts, cache_len) = match self.image_cache.as_mut() {
+			Some(cache) => (
+				std::mem::take(&mut cache.hits),
+				std::mem::take(&mut cache.misses),
+				std::mem::take(&mut cache.evicts),
+				cache.entries.len(),
+			),
+			None => (0, 0, 0, 0),
+		};
 		tracing::info!(
 			imports,
+			cache_hits,
+			cache_misses,
+			cache_evicts,
+			cache_len,
 			retained_imports = self.retained_on_unknown.len(),
 			"PyroWave DMA-BUF import summary"
 		);
@@ -1857,7 +2124,7 @@ impl PyroWaveEncoder {
 	}
 
 	pub(crate) fn import_cache_len(&self) -> usize {
-		self.retained_on_unknown.len()
+		self.retained_on_unknown.len() + self.image_cache.as_ref().map_or(0, |cache| cache.entries.len())
 	}
 
 	pub(crate) fn device_name(&self) -> &str {
@@ -1867,9 +2134,9 @@ impl PyroWaveEncoder {
 
 impl Drop for PyroWaveEncoder {
 	fn drop(&mut self) {
-		// Any imports retained after an unknown-completion error must be
-		// destroyed before the device; clear them explicitly before destroying
-		// the encoder.
+		// Cached and retained imports must be destroyed before the device;
+		// drop them explicitly before destroying the encoder.
+		self.image_cache = None;
 		self.retained_on_unknown.clear();
 		// SAFETY: this wrapper owns the encoder and packetization waited for the
 		// last queued frame before returning it.
@@ -1887,6 +2154,85 @@ mod tests {
 	use std::os::fd::AsRawFd;
 
 	use super::*;
+
+	#[test]
+	fn image_cache_reuses_evicts_and_bounds_entries() {
+		use std::cell::Cell;
+		struct Resource(Rc<Cell<usize>>);
+		impl Drop for Resource {
+			fn drop(&mut self) {
+				self.0.set(self.0.get() - 1);
+			}
+		}
+		let live = Rc::new(Cell::new(0));
+		let make_entry = |file: &std::fs::File, width: u32, now: Instant| {
+			live.set(live.get() + 1);
+			CachedImageEntry {
+				value: Resource(Rc::clone(&live)),
+				identity_fd: file.try_clone().unwrap().into(),
+				width,
+				height: 1080,
+				format: vk::Format::B8G8R8A8_UNORM,
+				modifier: 0,
+				layouts: [(0, width * 4), (0, 0), (0, 0), (0, 0)],
+				plane_count: 1,
+				last_used: now,
+			}
+		};
+		let file_a = tempfile::tempfile().unwrap();
+		let desc_a = DmabufDesc {
+			planes: [(file_a.as_fd(), 0, 1920 * 4); 4],
+			plane_count: 1,
+			width: 1920,
+			height: 1080,
+			fourcc: 0,
+			modifier: 0,
+		};
+		let mut cache = ImageCache::new();
+		let start = Instant::now();
+		cache.put(make_entry(&file_a, 1920, start), start);
+		assert_eq!(live.get(), 1);
+		// Matching lookup hits and takes ownership out exclusively.
+		let taken = cache
+			.take_matching(&desc_a, vk::Format::B8G8R8A8_UNORM, start)
+			.expect("cache hit");
+		assert_eq!(cache.entries.len(), 0);
+		assert!(
+			cache
+				.take_matching(&desc_a, vk::Format::B8G8R8A8_UNORM, start)
+				.is_none(),
+			"in-flight entry must not alias"
+		);
+		cache.put(taken, start);
+		// Geometry mismatch misses.
+		let desc_mismatch = DmabufDesc { width: 1280, ..desc_a };
+		assert!(
+			cache
+				.take_matching(&desc_mismatch, vk::Format::B8G8R8A8_UNORM, start)
+				.is_none()
+		);
+		// Bounded LRU drops oldest beyond MAX_ENTRIES without leaking.
+		let mut files = Vec::new();
+		for i in 1..=(ImageCache::<Resource>::MAX_ENTRIES + 4) {
+			let f = tempfile::tempfile().unwrap();
+			let now = start + Duration::from_millis(i as u64);
+			cache.put(make_entry(&f, 1920, now), now);
+			files.push(f);
+			assert!(cache.entries.len() <= ImageCache::<Resource>::MAX_ENTRIES);
+			assert_eq!(live.get(), cache.entries.len());
+		}
+		// Expired entries are swept after TTL.
+		let expired = start + ImageCache::<Resource>::TTL + Duration::from_secs(10);
+		for _ in 0..ImageCache::<Resource>::SWEEP_INTERVAL {
+			assert!(
+				cache
+					.take_matching(&desc_a, vk::Format::B8G8R8A8_UNORM, expired)
+					.is_none()
+			);
+		}
+		assert!(cache.entries.is_empty());
+		assert_eq!(live.get(), 0);
+	}
 
 	/// A portable install (`<prefix>/bin/pyroshine`, `<prefix>/lib/...`)
 	/// started without its start script still loads its own library first.
