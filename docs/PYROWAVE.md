@@ -373,7 +373,11 @@ needed for the current frame budget and readback slack, the encoder replaces
 it on reuse. Only the current output range goes to the codec, and only the
 reported packet bytes reach the sender. See
 [the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
-keep identity/layout validation and child-before-parent cleanup intact.
+keep identity/layout validation and child-before-parent cleanup intact. The
+codec reuses the first scaled-input image view for each live imported image.
+Its registry removes the view with the owning import; unregistered images and
+alternate view descriptions use temporary views. The caller must keep imports
+alive until GPU completion, including on error.
 
 `pyrowave.rs` owns the PyroWave C API unsafe boundary. It loads a narrow handwritten
 set of symbols, validates the exact ABI, owns device/encoder/image handles, and

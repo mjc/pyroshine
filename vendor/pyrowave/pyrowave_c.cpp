@@ -14,6 +14,9 @@
 #include "scaler.hpp"
 #include "thread_id.hpp"
 
+#include <mutex>
+#include <unordered_map>
+
 using namespace Granite;
 using namespace Vulkan;
 using namespace PyroWave;
@@ -56,6 +59,9 @@ struct pyrowave_device_opaque
 {
 	Context context;
 	Device device;
+	// Entries are removed before the imported image can be destroyed.
+	std::mutex imported_images_lock;
+	std::unordered_map<VkImage, pyrowave_image> imported_images;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	CommandBuffer::Type queue_type = CommandBuffer::Type::Generic;
 #ifdef __ANDROID__
@@ -614,7 +620,12 @@ void pyrowave_sync_object_destroy(pyrowave_sync_object sync)
 struct pyrowave_image_opaque
 {
 	Device *device = nullptr;
+	pyrowave_device owner = nullptr;
 	ImageHandle img;
+	// Destroy the cached view and wrapper before the owned imported image.
+	ImageHandle cached_wrapper;
+	ImageViewHandle cached_view;
+	pyrowave_image_view cached_desc = {};
 };
 
 pyrowave_result pyrowave_image_create(const pyrowave_image_create_info *info, pyrowave_image *out_image)
@@ -684,7 +695,12 @@ pyrowave_result pyrowave_image_create(const pyrowave_image_create_info *info, py
 
 	auto *image = new pyrowave_image_opaque();
 	image->device = &device;
+	image->owner = info->device;
 	image->img = std::move(img);
+	{
+		std::lock_guard<std::mutex> lock(image->owner->imported_images_lock);
+		image->owner->imported_images.emplace(image->img->get_image(), image);
+	}
 
 	*out_image = image;
 	return PYROWAVE_SUCCESS;
@@ -897,6 +913,13 @@ void pyrowave_image_destroy(pyrowave_image image)
 {
 	auto *device = image->device;
 	Util::set_thread_logging_interface(&null_logger);
+	{
+		std::lock_guard<std::mutex> lock(image->owner->imported_images_lock);
+		auto &images = image->owner->imported_images;
+		auto itr = images.find(image->img->get_image());
+		if (itr != images.end() && itr->second == image)
+			images.erase(itr);
+	}
 	delete image;
 
 	// Pump frame contexts through to make sure memory gets freed eventually.
@@ -1028,6 +1051,44 @@ static bool wrap_view(Device *device, const pyrowave_image_view &view, ImageHand
 	if (!wrapped_view)
 		return false;
 
+	return true;
+}
+
+// A Vulkan handle alone is not a cache identity: the driver may reuse it after
+// image destruction. Only cache views of imports registered to this device,
+// and discard the cached objects when that import is destroyed. External raw
+// images and a second view configuration retain the original one-shot path.
+static bool wrap_scaled_input(pyrowave_device device, const pyrowave_image_view &view,
+                              ImageHandle &wrapped_image, ImageViewHandle &wrapped_view)
+{
+	std::lock_guard<std::mutex> lock(device->imported_images_lock);
+	auto itr = device->imported_images.find(view.image);
+	if (itr == device->imported_images.end())
+		return wrap_view(&device->device, view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT);
+
+	auto *image = itr->second;
+	const auto &cached = image->cached_desc;
+	const bool matches = image->cached_view &&
+		cached.image == view.image && cached.width == view.width && cached.height == view.height &&
+		cached.image_format == view.image_format && cached.view_format == view.view_format &&
+		cached.mip_level == view.mip_level && cached.layer == view.layer &&
+		cached.aspect == view.aspect && cached.swizzle == view.swizzle && cached.layout == view.layout;
+	if (matches)
+	{
+		wrapped_image = image->cached_wrapper;
+		wrapped_view = image->cached_view;
+		return true;
+	}
+
+	if (!wrap_view(&device->device, view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
+		return false;
+	// Do not evict a view while an older submission might still reference it.
+	if (!image->cached_view)
+	{
+		image->cached_desc = view;
+		image->cached_wrapper = wrapped_image;
+		image->cached_view = wrapped_view;
+	}
 	return true;
 }
 
@@ -1467,7 +1528,7 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	{
 		ImageHandle wrapped_image;
 		ImageViewHandle wrapped_view;
-		if (!wrap_view(device, scaling_info->view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
+		if (!wrap_scaled_input(encoder->pyro_device, scaling_info->view, wrapped_image, wrapped_view))
 		{
 			device->submit_discard(cmd);
 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
@@ -1592,7 +1653,7 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	{
 		ImageHandle wrapped_image;
 		ImageViewHandle wrapped_view;
-		if (!wrap_view(device, scaling_info->view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
+		if (!wrap_scaled_input(encoder->pyro_device, scaling_info->view, wrapped_image, wrapped_view))
 		{
 			device->submit_discard(cmd);
 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;

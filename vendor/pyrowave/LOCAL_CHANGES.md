@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0028).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0029).
 
 ## Changes from upstream
 
@@ -51,6 +51,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0026-shaders-regenerate-slangmosh.patch` | Regenerate `shaders/slangmosh.hpp` once at the end of the series for the shader changes in `0012`, `0016`–`0023`, and `0025` (matching `slangmosh.sh`). | Keeps shader patches reviewable without duplicating the generated SPIR-V header diff in every patch; reconstructed output is byte-for-byte identical. |
 | `0027-granite-disable-bda-for-video.patch` | Add `granite-disable-bda-for-video.patch` to disable `bufferDeviceAddress`, `descriptorIndexing`, `descriptorBuffer`, and `descriptorHeap` (and their `vk12_features` / extension sub-bits) when `CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT` is set. | PyroWave uses standard descriptor sets and never uses BDA or bindless descriptors; disabling them removes `SHADER_DEVICE_ADDRESS` tags from internal allocations and enables per-CS DMA-BUF BO tracking in patched RADV so cached imports stay out of `global_bo_list`. Host code only; no shader changes. |
 | `0028-c-api-skip-unused-default-views-in-wrap-view.patch` | Set `IMAGE_MISC_NO_DEFAULT_VIEWS_BIT` in `wrap_view()` before calling `device->wrap_image()`. | Every caller of `wrap_view()` creates its own explicit `ImageView` and never accesses `wrapped_image->get_view()`; skipping default views eliminates an unused `vkCreateImageView` + `vkDestroyImageView` pair on every encoded frame. Host code only; no shader changes. |
+| `0029-c-api-reuse-imported-image-views.patch` | Reuse the first scaled-input view for each live PyroWave-owned import; leave unregistered images and alternate views on the existing temporary-view path. | Avoid recreating a Vulkan image view for repeated frames without relying on a recyclable raw image handle as a lifetime identity. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the
