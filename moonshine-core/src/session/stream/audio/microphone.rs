@@ -39,6 +39,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_shutdown::{DelayShutdownToken, ShutdownManager};
+#[cfg(test)]
+use opus1::{Application, OpusEncoder};
+use opus1::{Channels, OpusDecoder, SampleRate};
 use tokio::net::UdpSocket;
 
 use super::encoder::audio_iv;
@@ -228,7 +231,7 @@ struct ReceiveStats {
 
 /// Decodes datagrams into a feed; socket-free for tests.
 struct Receiver {
-	decoder: opus::Decoder,
+	decoder: OpusDecoder,
 	feed: MicrophoneFeed,
 	/// Sequence of the newest decoded packet of the current sender.
 	last_sequence: Option<u16>,
@@ -242,9 +245,9 @@ struct Receiver {
 }
 
 impl Receiver {
-	fn new(feed: MicrophoneFeed) -> Result<Self, opus::Error> {
+	fn new(feed: MicrophoneFeed) -> Result<Self, opus1::Error> {
 		Ok(Self {
-			decoder: opus::Decoder::new(MICROPHONE_SAMPLE_RATE, opus::Channels::Mono)?,
+			decoder: OpusDecoder::new(SampleRate::Hz48000, Channels::Mono)?,
 			feed,
 			last_sequence: None,
 			packet_samples: ms(10),
@@ -308,12 +311,12 @@ impl Receiver {
 		self.last_packet = Some(Instant::now());
 		self.stats.packets += 1;
 
-		if let Ok(samples) = opus::packet::get_nb_samples(opus, MICROPHONE_SAMPLE_RATE)
+		if let Ok(samples) = opus1::packet::nb_samples(opus, SampleRate::Hz48000)
 			&& (1..=MAX_PACKET_SAMPLES).contains(&samples)
 		{
 			self.packet_samples = samples;
 		}
-		match self.decoder.decode_float(opus, &mut self.pcm, false) {
+		match self.decoder.decode(opus, MAX_PACKET_SAMPLES, &mut self.pcm) {
 			Ok(samples) => self.feed.push(&self.pcm[..samples]),
 			Err(error) => {
 				self.stats.decode_errors += 1;
@@ -332,7 +335,12 @@ impl Receiver {
 		for index in 0..lost {
 			let fec = index + 1 == lost;
 			let input: &[u8] = if fec { next } else { &[] };
-			match self.decoder.decode_float(input, &mut self.pcm[..samples], fec) {
+			let decoded = if fec {
+				self.decoder.decode_fec(input, samples, &mut self.pcm[..samples])
+			} else {
+				self.decoder.decode(input, samples, &mut self.pcm[..samples])
+			};
+			match decoded {
 				Ok(decoded) => {
 					self.feed.push(&self.pcm[..decoded]);
 					if fec {
@@ -349,7 +357,7 @@ impl Receiver {
 	/// Forget the previous sender's stream position and audio.
 	fn restart(&mut self) {
 		self.last_sequence = None;
-		let _ = self.decoder.reset_state();
+		self.decoder.reset_state();
 		self.feed.clear();
 	}
 
@@ -553,17 +561,19 @@ mod tests {
 		SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 50000))
 	}
 
-	fn tone(encoder: &mut opus::Encoder, frame: usize) -> Vec<u8> {
+	fn tone(encoder: &mut OpusEncoder, frame: usize) -> Vec<u8> {
 		let pcm: Vec<f32> = (0..ms(10))
 			.map(|i| ((frame * ms(10) + i) as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.5)
 			.collect();
-		encoder.encode_vec_float(&pcm, 1275).unwrap()
+		let mut packet = vec![0; 1275];
+		let len = encoder.encode(&pcm, pcm.len(), &mut packet).unwrap();
+		packet.truncate(len);
+		packet
 	}
 
-	fn encoder() -> opus::Encoder {
-		let mut encoder =
-			opus::Encoder::new(MICROPHONE_SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
-		encoder.set_inband_fec(true).unwrap();
+	fn encoder() -> OpusEncoder {
+		let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).unwrap();
+		encoder.set_inband_fec(opus1::InbandFec::On);
 		encoder.set_packet_loss_perc(10).unwrap();
 		encoder
 	}

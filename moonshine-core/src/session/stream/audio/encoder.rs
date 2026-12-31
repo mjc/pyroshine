@@ -1,7 +1,9 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
 use fec_rs::galois;
+use opus1::{Application, Bitrate, SampleRate, multistream::MultistreamEncoder};
 use tokio::sync::mpsc;
 
 use crate::crypto::encrypt_cbc_in_place;
@@ -123,6 +125,7 @@ impl AudioEncoder {
 		direct_target: Option<Arc<DirectAudioTarget>>,
 	) -> Result<(), ()> {
 		let stream_config = &context.audio_config.stream_config;
+		let channels = stream_config.channels as u8;
 		tracing::debug!("Starting audio encoder.");
 		tracing::debug!(
 			"Creating audio encoder with sample rate {}, {} channels ({} streams, {} coupled), Opus complexity {}.",
@@ -148,6 +151,7 @@ impl AudioEncoder {
 				let _worker = worker;
 				inner.run(
 					sample_rate,
+					channels,
 					context.packet_duration_ms,
 					frame_rx,
 					frame_recycle_tx,
@@ -182,29 +186,29 @@ fn create_encoder(
 	stream_config: &OpusStreamConfig,
 	packet_duration_ms: u32,
 	opus_complexity: i32,
-) -> Result<opus::MSEncoder, ()> {
-	let mut encoder = opus::MSEncoder::new(
+) -> Result<MultistreamEncoder, ()> {
+	let sample_rate = SampleRate::try_from(sample_rate).map_err(|e| tracing::warn!("Invalid Opus sample rate: {e}"))?;
+	let mut encoder = MultistreamEncoder::new(
 		sample_rate,
-		stream_config.streams,
-		stream_config.coupled_streams,
+		stream_config.channels as usize,
+		stream_config.streams as usize,
+		stream_config.coupled_streams as usize,
 		&stream_config.mapping[..stream_config.channels as usize],
-		opus::Application::LowDelay,
+		Application::RestrictedLowDelay,
 	)
 	.map_err(|e| tracing::warn!("Failed to create audio encoder: {e}"))?;
-	encoder.set_complexity(opus_complexity).map_err(|e| {
-		tracing::warn!(
-			complexity = opus_complexity,
-			"Failed to set Opus encoder complexity: {e}"
-		)
-	})?;
 	encoder
-		.set_vbr(false)
-		.map_err(|e| tracing::warn!("Failed to disable variable bitrate: {e}"))?;
-	encoder
-		.set_bitrate(opus::Bitrate::Bits(
-			opus_bitrate(stream_config, packet_duration_ms) as i32
-		))
-		.map_err(|e| tracing::warn!("Failed to set audio bitrate: {e}"))?;
+		.set_complexity(u8::try_from(opus_complexity).unwrap_or(u8::MAX))
+		.map_err(|e| {
+			tracing::warn!(
+				complexity = opus_complexity,
+				"Failed to set Opus encoder complexity: {e}"
+			)
+		})?;
+	encoder.set_vbr(false);
+	let bitrate = opus_bitrate(stream_config, packet_duration_ms);
+	let bitrate = NonZeroU32::new(bitrate).ok_or_else(|| tracing::warn!("Opus bitrate must be nonzero"))?;
+	encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate));
 	Ok(encoder)
 }
 
@@ -224,10 +228,11 @@ impl AudioEncoderInner {
 	fn run(
 		self,
 		sample_rate: u32,
+		mut channels: u8,
 		packet_duration_ms: u32,
 		frame_rx: super::AudioFrameReceiver,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		mut encoder: opus::MSEncoder,
+		mut encoder: MultistreamEncoder,
 		keys_rx: SessionKeysReceiver,
 		mut encrypt: bool,
 		packet_tx: mpsc::Sender<AudioPacketMessage>,
@@ -331,6 +336,7 @@ impl AudioEncoderInner {
 							return;
 						},
 					}
+					channels = command.context.audio_config.stream_config.channels as u8;
 					encrypt = command.context.encrypt_audio;
 					generation = command.generation;
 					keys = command.keys;
@@ -385,13 +391,12 @@ impl AudioEncoderInner {
 			};
 
 			let (rtp, payload) = packet.split_at_mut(RTP_HEADER_SIZE);
-			let encoded_size = match encoder.encode_float(&frame.buf, &mut payload[..MAX_OPUS_PAYLOAD_SIZE]) {
+			let frame_size = frame.buf.len() / usize::from(channels);
+			let encoded_size = match encoder.encode(&frame.buf, frame_size, &mut payload[..MAX_OPUS_PAYLOAD_SIZE]) {
 				Ok(encoded_size) => encoded_size,
 				Err(e) => {
 					tracing::warn!("Failed to encode audio: {e}");
-					let _ = encoder
-						.reset_state()
-						.map_err(|e| tracing::warn!("Failed to reset Opus encoder state: {e}"));
+					encoder.reset_state();
 					// Return the frame for recycling even on error.
 					let _ = frame_recycle_tx.try_send(AudioFrame {
 						buf: frame.buf,
@@ -487,10 +492,10 @@ mod tests {
 		for complexity in [0, 6, 10] {
 			let stream = &super::super::OPUS_HIGH_STEREO;
 			let mut encoder = create_encoder(48_000, stream, 10, complexity).unwrap();
-			assert_eq!(encoder.get_complexity().unwrap(), complexity);
+			assert_eq!(encoder.complexity(), complexity as u8);
 			let pcm = vec![0.0f32; 480];
 			let mut encoded = [0u8; MAX_OPUS_PAYLOAD_SIZE];
-			assert!(encoder.encode_float(&pcm, &mut encoded).unwrap() > 0);
+			assert!(encoder.encode(&pcm, pcm.len() / 2, &mut encoded).unwrap() > 0);
 		}
 	}
 
@@ -778,8 +783,8 @@ mod tests {
 		)
 		.unwrap();
 		let mut encoded = vec![0; MAX_SHARD_SIZE];
-		reference.encode_float(&vec![0.8; 480], &mut encoded).unwrap();
-		let size = reference.encode_float(&vec![0.8; 480], &mut encoded).unwrap();
+		reference.encode(&vec![0.8; 480], 240, &mut encoded).unwrap();
+		let size = reference.encode(&vec![0.8; 480], 240, &mut encoded).unwrap();
 		assert_eq!(
 			&data[12..],
 			encrypt_cbc(
@@ -878,7 +883,9 @@ mod tests {
 				assert!(data.len() <= MAX_PACKET_SIZE);
 				assert_eq!(data[1], 97);
 				assert_eq!(u16::from_be_bytes(data[2..4].try_into().unwrap()), sequence);
-				let size = reference.encode_float(&samples, &mut encoded).unwrap();
+				let size = reference
+					.encode(&samples, samples.len() / channels as usize, &mut encoded)
+					.unwrap();
 				assert_eq!(
 					&data[12..],
 					encrypt_cbc(
@@ -975,7 +982,9 @@ mod tests {
 							})
 							.collect();
 						let mut encoded = vec![0u8; MAX_OPUS_PAYLOAD_SIZE];
-						let size = encoder.encode_float(&noise, &mut encoded).unwrap();
+						let size = encoder
+							.encode(&noise, samples / channels as usize, &mut encoded)
+							.unwrap();
 						assert!(size <= MAX_OPUS_PAYLOAD_SIZE, "{channels:?} {quality:?} {duration} ms");
 					}
 				}

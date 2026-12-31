@@ -35,7 +35,7 @@ mio = { version = "1.2.4", features = ["net", "os-ext", "os-poll"] }
 moonshine-management = { path = "../moonshine-management" }
 network-interface = "2.0.5"
 notify-rust = "4.18.2"
-opus = "0.4.0"
+opus1 = { git = "https://github.com/mjc/opus1", rev = "b9c586a956c17507842c51e4121fb212e5b11dc4" }
 rustix = { version = "1.1", features = ["event", "fs", "net", "pipe", "process", "time"] }
 pixelforge = { git = "https://github.com/hgaiser/pixelforge", tag = "v0.15.0", features = ["dmabuf"] }
 pulseaudio = "0.3.1"
