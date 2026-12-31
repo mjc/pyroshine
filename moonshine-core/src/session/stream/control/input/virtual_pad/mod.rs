@@ -279,6 +279,9 @@ struct Identity {
 	descriptor: &'static [u8],
 }
 
+/// Upper bound on any emulated profile's HID input report (DualShock 4 / DualSense are 78 bytes).
+const MAX_INPUT_REPORT: usize = 128;
+
 /// The report layouts and protocol of one emulated pad.
 trait Profile: Send {
 	fn identity(&self) -> Identity;
@@ -288,13 +291,29 @@ trait Profile: Send {
 		None
 	}
 
-	/// The input report for `state`.
-	fn input_report(&mut self, state: &PadState) -> Vec<u8>;
+	/// Write the input report for `state` into `out` and return its length.
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize;
 
-	/// A second input report that follows each [`Self::input_report`], for pads that multiplex
-	/// their state over two reports (the classic Steam Controller's left pad and stick).
-	fn extra_input_report(&mut self, _state: &PadState) -> Option<Vec<u8>> {
+	/// Write a second input report that follows each [`Self::write_input_report`], for pads that
+	/// multiplex their state over two reports (the classic Steam Controller's left pad and stick).
+	fn write_extra_input_report(&mut self, _state: &PadState, _out: &mut [u8]) -> Option<usize> {
 		None
+	}
+
+	/// Convenience wrapper returning the input report as a `Vec<u8>`.
+	#[cfg(test)]
+	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
+		let mut buf = [0u8; MAX_INPUT_REPORT];
+		let len = self.write_input_report(state, &mut buf);
+		buf[..len].to_vec()
+	}
+
+	/// Convenience wrapper returning the extra input report as a `Vec<u8>`.
+	#[cfg(test)]
+	fn extra_input_report(&mut self, state: &PadState) -> Option<Vec<u8>> {
+		let mut buf = [0u8; MAX_INPUT_REPORT];
+		self.write_extra_input_report(state, &mut buf)
+			.map(|len| buf[..len].to_vec())
 	}
 
 	/// A separate report for the battery, for pads that do not carry it in the input report.
@@ -363,11 +382,25 @@ impl Shared {
 		}
 	}
 
+	fn write_input(&self, report: &[u8]) {
+		if let Err(e) = uhid::write_input2(&self.fd, report) {
+			tracing::trace!("Failed to write a uhid input event: {e}");
+		}
+	}
+
 	fn send_state(&self, inner: &mut Inner) {
-		let report = inner.profile.input_report(&inner.state);
-		self.write(&uhid::input2(&report));
-		if let Some(report) = inner.profile.extra_input_report(&inner.state) {
-			self.write(&uhid::input2(&report));
+		let mut buf = [0u8; uhid::INPUT2_HEADER_SIZE + MAX_INPUT_REPORT];
+		let len = inner
+			.profile
+			.write_input_report(&inner.state, &mut buf[uhid::INPUT2_HEADER_SIZE..]);
+		uhid::write_input2_header(&mut buf, len);
+		self.write(&buf[..uhid::INPUT2_HEADER_SIZE + len]);
+		if let Some(len) = inner
+			.profile
+			.write_extra_input_report(&inner.state, &mut buf[uhid::INPUT2_HEADER_SIZE..])
+		{
+			uhid::write_input2_header(&mut buf, len);
+			self.write(&buf[..uhid::INPUT2_HEADER_SIZE + len]);
 		}
 	}
 }
@@ -458,7 +491,7 @@ impl VirtualPad {
 		if (inner.state.battery_state, inner.state.battery_percent) != (before.battery_state, before.battery_percent)
 			&& let Some(report) = inner.profile.battery_report(&inner.state)
 		{
-			self.shared.write(&uhid::input2(&report));
+			self.shared.write_input(&report);
 		}
 	}
 
@@ -553,7 +586,7 @@ fn run(
 				&& Instant::now() >= at
 				&& let Some(report) = inner.profile.battery_report(&inner.state)
 			{
-				shared.write(&uhid::input2(&report));
+				shared.write_input(&report);
 				next_battery = Some(Instant::now() + battery_period);
 			}
 			drop(inner);
@@ -584,7 +617,7 @@ fn handle(shared: &Shared, event: uhid::Event) -> Vec<Feedback> {
 		uhid::Event::Open | uhid::Event::Close | uhid::Event::Stop | uhid::Event::Other(_) => {},
 	}
 	for reply in &reaction.replies {
-		shared.write(&uhid::input2(reply));
+		shared.write_input(reply);
 	}
 	reaction.feedback
 }

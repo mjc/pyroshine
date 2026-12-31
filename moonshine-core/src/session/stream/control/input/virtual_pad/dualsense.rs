@@ -342,12 +342,13 @@ impl Profile for DualSense {
 		}
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
 		self.sequence = if self.sequence >= 254 { 0 } else { self.sequence + 1 };
 		// The sensor timestamp counts in units of 1/3 µs.
 		let timestamp = (self.start.elapsed().as_nanos() / 333) as u32;
 
-		let mut report = vec![0u8; INPUT_REPORT_SIZE];
+		let report = &mut out[..INPUT_REPORT_SIZE];
+		report.fill(0);
 		report[0] = INPUT_REPORT;
 		let p = 2;
 		report[p] = axis_u8(state.left_stick.0);
@@ -371,14 +372,14 @@ impl Profile for DualSense {
 				}
 			}
 		}
-		write_motion(&mut report, p + 15, state, GYRO_SCALE, ACCEL_SCALE);
+		write_motion(report, p + 15, state, GYRO_SCALE, ACCEL_SCALE);
 		report[p + 27..p + 31].copy_from_slice(&timestamp.to_le_bytes());
 		report[p + 32..p + 36].copy_from_slice(&touch_point(&state.touch[0], TOUCHPAD_HEIGHT));
 		report[p + 36..p + 40].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
 		report[p + 52] = battery_byte(state);
 		report[p + 53] = 0x0C;
-		crc::sign(crc::INPUT_SEED, &mut report);
-		report
+		crc::sign(crc::INPUT_SEED, report);
+		INPUT_REPORT_SIZE
 	}
 
 	fn feature_report(&mut self, number: u8) -> Option<Vec<u8>> {

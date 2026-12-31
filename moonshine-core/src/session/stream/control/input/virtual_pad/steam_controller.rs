@@ -214,8 +214,9 @@ impl Profile for SteamController {
 		}
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
-		let mut report = vec![0u8; REPORT_SIZE];
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
+		let report = &mut out[..REPORT_SIZE];
+		report.fill(0);
 		report[0] = STATE_REPORT;
 		report[1] = self.sequence;
 		self.sequence = self.sequence.wrapping_add(1);
@@ -249,8 +250,12 @@ impl Profile for SteamController {
 		}
 
 		let trigger = |value: u8| ((u32::from(value) * 32767 + 127) / 255) as i16;
-		let mut fields: Vec<u8> = Vec::with_capacity(44);
-		fields.extend(pad_buttons.to_le_bytes());
+		let mut off = 2usize;
+		let mut put = |bytes: &[u8]| {
+			report[off..off + bytes.len()].copy_from_slice(bytes);
+			off += bytes.len();
+		};
+		put(&pad_buttons.to_le_bytes());
 		for value in [
 			trigger(state.left_trigger),
 			trigger(state.right_trigger),
@@ -263,13 +268,13 @@ impl Profile for SteamController {
 		.chain(trackpad(state.touch[1]))
 		.chain(trackpad(state.touch[0]))
 		{
-			fields.extend(value.to_le_bytes());
+			put(&value.to_le_bytes());
 		}
 
 		// The IMU: a microsecond clock, then acceleration and angular speed. The pad's axes are
 		// X, then -Z and Y of the SDL axes.
 		let timestamp = self.start.elapsed().as_micros() as u32;
-		fields.extend(timestamp.to_le_bytes());
+		put(&timestamp.to_le_bytes());
 		let [ax, ay, az] = state.accel;
 		let [gx, gy, gz] = state.gyro;
 		for value in [
@@ -280,10 +285,9 @@ impl Profile for SteamController {
 			scale_i16(-gz, GYRO_SCALE),
 			scale_i16(gy, GYRO_SCALE),
 		] {
-			fields.extend(value.to_le_bytes());
+			put(&value.to_le_bytes());
 		}
-		report[2..2 + fields.len()].copy_from_slice(&fields);
-		report
+		REPORT_SIZE
 	}
 
 	fn battery_report(&self, state: &PadState) -> Option<Vec<u8>> {

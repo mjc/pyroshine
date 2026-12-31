@@ -136,8 +136,9 @@ impl SteamNative {
 
 	/// The report for `state`, with the next sequence number. `pad_frame` (classic only) makes the
 	/// frame that carries the D-pad as left pad positions.
-	fn report(&mut self, state: &PadState, pad_frame: bool) -> Vec<u8> {
-		let mut report = vec![0u8; REPORT_SIZE];
+	fn report_into(&mut self, state: &PadState, pad_frame: bool, out: &mut [u8]) -> usize {
+		let report = &mut out[..REPORT_SIZE];
+		report.fill(0);
 		let deck = self.deck;
 		report[..4].copy_from_slice(&[1, 0, if deck { 9 } else { 1 }, if deck { 64 } else { 60 }]);
 		self.sequence = self.sequence.wrapping_add(1);
@@ -157,23 +158,23 @@ impl SteamNative {
 
 		if deck {
 			let trigger = |value: u8| (u32::from(value) * 32767 / 255) as i16;
-			put(&mut report, 44, trigger(state.left_trigger));
-			put(&mut report, 46, trigger(state.right_trigger));
-			put(&mut report, 48, state.left_stick.0);
-			put(&mut report, 50, state.left_stick.1);
-			put(&mut report, 52, state.right_stick.0);
-			put(&mut report, 54, state.right_stick.1);
+			put(report, 44, trigger(state.left_trigger));
+			put(report, 46, trigger(state.right_trigger));
+			put(report, 48, state.left_stick.0);
+			put(report, 50, state.left_stick.1);
+			put(report, 52, state.right_stick.0);
+			put(report, 54, state.right_stick.1);
 			// Touch point 1 is the left pad, point 0 the right one (as on the 2026 model).
 			for (pad, point) in [(0, state.touch[1]), (1, state.touch[0])] {
-				write_contact(&mut report, pad, &point);
+				write_contact(report, pad, &point);
 			}
 		} else {
 			// SDL normalizes the classic raw trigger by its 26000/129 endpoint.
 			let raw = |trigger: u8| ((u32::from(trigger) * 26000 + (255 * 129 / 2)) / (255 * 129)) as u8;
 			report[11] = raw(state.left_trigger);
 			report[12] = raw(state.right_trigger);
-			put(&mut report, 20, state.right_stick.0);
-			put(&mut report, 22, state.right_stick.1);
+			put(report, 20, state.right_stick.0);
+			put(report, 22, state.right_stick.1);
 			let dpad = state.buttons & (buttons::UP | buttons::DOWN | buttons::LEFT | buttons::RIGHT);
 			if pad_frame {
 				// Left pad data, with the stick still held (0x08 | 0x80).
@@ -187,14 +188,14 @@ impl SteamNative {
 						0
 					}
 				};
-				put(&mut report, 16, axis(buttons::RIGHT, buttons::LEFT));
-				put(&mut report, 18, axis(buttons::UP, buttons::DOWN));
+				put(report, 16, axis(buttons::RIGHT, buttons::LEFT));
+				put(report, 18, axis(buttons::UP, buttons::DOWN));
 			} else {
 				if dpad != 0 {
 					report[10] |= 0x80;
 				}
-				put(&mut report, 16, state.left_stick.0);
-				put(&mut report, 18, state.left_stick.1);
+				put(report, 16, state.left_stick.0);
+				put(report, 18, state.left_stick.1);
 			}
 		}
 
@@ -208,10 +209,10 @@ impl SteamNative {
 			(gyro_at, [gx, gyro_z, gy], GYRO_SCALE),
 		] {
 			for (i, value) in values.into_iter().enumerate() {
-				put(&mut report, offset + 2 * i, super::scale_i16(value, scale));
+				put(report, offset + 2 * i, super::scale_i16(value, scale));
 			}
 		}
-		report
+		REPORT_SIZE
 	}
 
 	/// Run a command; an `Err` is the errno for the driver. Returns simple rumble, if any.
@@ -304,13 +305,13 @@ impl Profile for SteamNative {
 		Some(self.serial())
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
-		self.report(state, false)
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
+		self.report_into(state, false, out)
 	}
 
-	fn extra_input_report(&mut self, state: &PadState) -> Option<Vec<u8>> {
+	fn write_extra_input_report(&mut self, state: &PadState, out: &mut [u8]) -> Option<usize> {
 		let dpad = buttons::UP | buttons::DOWN | buttons::LEFT | buttons::RIGHT;
-		(!self.deck && state.buttons & dpad != 0).then(|| self.report(state, true))
+		(!self.deck && state.buttons & dpad != 0).then(|| self.report_into(state, true, out))
 	}
 
 	fn battery_report(&self, state: &PadState) -> Option<Vec<u8>> {

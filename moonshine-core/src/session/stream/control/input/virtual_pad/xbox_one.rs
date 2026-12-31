@@ -387,15 +387,14 @@ impl Profile for XboxOne {
 		}
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
-		let mut report = vec![
-			0u8;
-			if self.elite {
-				ELITE_INPUT_REPORT_SIZE
-			} else {
-				INPUT_REPORT_SIZE
-			}
-		];
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
+		let size = if self.elite {
+			ELITE_INPUT_REPORT_SIZE
+		} else {
+			INPUT_REPORT_SIZE
+		};
+		let report = &mut out[..size];
+		report.fill(0);
 		report[0] = INPUT_REPORT;
 		report[1..3].copy_from_slice(&axis_u16(state.left_stick.0, false).to_le_bytes());
 		report[3..5].copy_from_slice(&axis_u16(state.left_stick.1, true).to_le_bytes());
@@ -433,7 +432,7 @@ impl Profile for XboxOne {
 				}
 			}
 		}
-		report
+		size
 	}
 
 	fn battery_report(&self, state: &PadState) -> Option<Vec<u8>> {
