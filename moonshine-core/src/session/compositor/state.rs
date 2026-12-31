@@ -511,7 +511,14 @@ pub(crate) struct MoonshineCompositor {
 
 	// -- Desktop --
 	pub space: Space<smithay::desktop::Window>,
-    pub popups: smithay::desktop::PopupManager,
+	pub popups: smithay::desktop::PopupManager,
+	/// Whether any XDG popup is currently tracked in `popups`, allowing the
+	/// direct-scanout and surface-commit hot paths to skip `PopupManager`
+	/// lookups in the common zero-popup case.
+	pub(super) has_popups: bool,
+	/// Whether any surface committed or mapped since the last full frame-
+	/// callback and presentation-feedback drain across `space`.
+	pub(super) callbacks_pending: bool,
 	pub clock: Clock<Monotonic>,
 
 	// -- Lifecycle --
@@ -1175,6 +1182,8 @@ impl MoonshineCompositor {
 				pen_buttons: 0,
 				space,
 				popups: Default::default(),
+				has_popups: false,
+				callbacks_pending: true,
 				clock,
 				handle,
 				width,
@@ -1376,8 +1385,17 @@ impl MoonshineCompositor {
 		window: &smithay::desktop::Window,
 		fit: Option<&smithay::desktop::Window>,
 	) -> Option<SceneTransform> {
+		self.window_output_scale_with_surface(window, None, fit).0
+	}
+
+	fn window_output_scale_with_surface(
+		&self,
+		window: &smithay::desktop::Window,
+		known_surface: Option<&WlSurface>,
+		fit: Option<&smithay::desktop::Window>,
+	) -> (Option<SceneTransform>, Option<(i32, i32)>) {
 		if self.window_metadata.get(window).is_none_or(|m| m.is_useless()) {
-			return None;
+			return (None, None);
 		}
 		let out = self.output_rect();
 		let mut geo_cache = None;
@@ -1386,7 +1404,11 @@ impl MoonshineCompositor {
 		// itself (e.g. borderless fullscreen at another resolution). Avoid
 		// computing `window.geometry()` (`X11Surface::bbox` + surface lock) and
 		// `surface_origin()` on the common unscaled 1:1 path.
-		let (mut source_w, mut source_h) = match self.window_source_size(window) {
+		let source_size = match known_surface {
+			Some(surface) => Self::surface_source_size(surface),
+			None => self.window_source_size(window),
+		};
+		let (mut source_w, mut source_h) = match source_size {
 			Some(size) => size,
 			None => {
 				let geo = *geo_cache.insert(window.geometry());
@@ -1419,7 +1441,7 @@ impl MoonshineCompositor {
 			if is_focus {
 				self.scaling_report.set(None);
 			}
-			return None;
+			return (None, source_size);
 		}
 		let geo = geo_cache.unwrap_or_else(|| window.geometry());
 		let origin = origin_cache.unwrap_or_else(|| surface_origin(&self.space, window));
@@ -1451,7 +1473,7 @@ impl MoonshineCompositor {
 			offset_y = scale.offset_y,
 			"applying output scale"
 		);
-		Some((scale, origin))
+		(Some((scale, origin)), source_size)
 	}
 
 	/// Map an output-space point into the compositor's scene space, inverting
@@ -1603,7 +1625,15 @@ impl MoonshineCompositor {
 		if let Some(reason) = base_extras.rejection(self.capture_mode) {
 			return Err(reason);
 		}
-		let output_scale = self.compute_output_scale();
+		let focused_surface = self.focused_window.as_ref().and_then(|w| w.wl_surface());
+		let (output_scale, focused_source_size) = match self.focused_window.as_ref() {
+			Some(focused) => self.window_output_scale_with_surface(
+				focused,
+				focused_surface.as_deref(),
+				self.override_window.as_ref(),
+			),
+			None => (None, None),
+		};
 		let scale_mismatch = self.output.current_scale().fractional_scale() != self.base_output_scale;
 		let fractional_scale = self.output.current_scale().fractional_scale() != 1.0;
 		let can_direct_scale = allow_scaling
@@ -1653,25 +1683,29 @@ impl MoonshineCompositor {
 				self.upscale_scaler,
 				super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
 			);
+		let is_focused_window = self.focused_window.as_ref() == Some(window);
 		let expected_size = if output_scale.is_some() {
-			if self.focused_window.as_ref() != Some(window)
-				|| surface_origin(&self.space, window) != Point::from((0, 0))
-			{
+			if !is_focused_window || surface_origin(&self.space, window) != Point::from((0, 0)) {
 				return Err(DirectReject::Scaling);
 			}
-			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
+			let Some((sw, sh)) = focused_source_size.filter(|&(w, h)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
 			smithay::utils::Size::from((sw, sh))
 		} else {
 			output
 		};
-		let Some(root) = window.wl_surface() else {
+		let Some(root) = (if is_focused_window {
+			focused_surface
+		} else {
+			window.wl_surface()
+		}) else {
 			return Err(DirectReject::NoSurface);
 		};
-		if smithay::desktop::PopupManager::popups_for_surface(&root)
-			.next()
-			.is_some()
+		if self.has_popups
+			&& smithay::desktop::PopupManager::popups_for_surface(&root)
+				.next()
+				.is_some()
 		{
 			return Err(DirectReject::SurfaceTree);
 		}
@@ -2112,14 +2146,15 @@ impl MoonshineCompositor {
 	/// Frame callbacks allow the game to commit its newest buffer. Presentation
 	/// feedback for skipped commits is discarded, never reported as displayed.
 	fn service_uncaptured_frame(&mut self) {
+		if !self.callbacks_pending {
+			return;
+		}
+		let wl_now = self.clock.now();
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		for window in self.space.elements() {
-			window.send_frame(
-				&self.output,
-				self.clock.now(),
-				Some(std::time::Duration::ZERO),
-				|_, _| Some(self.output.clone()),
-			);
+			window.send_frame(&self.output, wl_now, Some(std::time::Duration::ZERO), |_, _| {
+				Some(self.output.clone())
+			});
 			window.take_presentation_feedback(
 				&mut feedback,
 				|_, _| Some(self.output.clone()),
@@ -2130,6 +2165,7 @@ impl MoonshineCompositor {
 		}
 		// Dropping feedback sends wp_presentation_feedback.discarded.
 		drop(feedback);
+		self.callbacks_pending = false;
 		if let Err(error) = self.display_handle.flush_clients() {
 			tracing::error!(%error, "Failed to flush uncaptured frame callbacks");
 		}
@@ -2407,8 +2443,10 @@ impl MoonshineCompositor {
 
 	/// Free capture slots unused for [`CAPTURE_SLOT_IDLE`]. Frames already
 	/// exported from a slot hold their own reference to its DMA-BUF.
-	fn release_idle_capture_slots(&mut self) {
-		let now = std::time::Instant::now();
+	fn release_idle_capture_slots(&mut self, now: std::time::Instant) {
+		if !self.buffer_pool.iter().any(Option::is_some) {
+			return;
+		}
 		for (idx, entry) in self.buffer_pool.iter_mut().enumerate() {
 			if entry.as_ref().is_some_and(|slot| {
 				slot.consumed.load(Ordering::Acquire) && now.duration_since(slot.last_used) >= CAPTURE_SLOT_IDLE
@@ -2425,6 +2463,7 @@ impl MoonshineCompositor {
 	fn render_and_export(&mut self, send_callbacks: bool) {
 		// The previous composited frame's callbacks precede this capture's.
 		self.finish_deferred_presentation();
+		let now = std::time::Instant::now();
 		let send_callbacks = self.callbacks_due(send_callbacks);
 		if self.log_stats && self.gpu_timer.has_pending() {
 			self.gpu_timer.poll(&mut self.renderer);
@@ -2438,7 +2477,7 @@ impl MoonshineCompositor {
 		}
 		self.retired_buffer_pools
 			.retain(|pool| !pool.iter().all(|slot| slot.consumed.load(Ordering::Acquire)));
-		self.release_idle_capture_slots();
+		self.release_idle_capture_slots(now);
 		if self
 			.color_management
 			.as_mut()
@@ -2453,7 +2492,7 @@ impl MoonshineCompositor {
 		self.update_overlay_z_order();
 
 		// A held cursor whose hide outlasted the hold disappears now.
-		if self.cursor.settle(std::time::Instant::now()) {
+		if self.cursor.settle(now) {
 			tracing::debug!("Cursor hidden");
 			self.screen_dirty = true;
 		}
@@ -2471,7 +2510,7 @@ impl MoonshineCompositor {
 			self.screen_dirty = true;
 			self.last_cursor_position = self.cursor_position;
 			// Moved since the last capture; this capture shows it now.
-			self.content_changed_at = Some(std::time::Instant::now());
+			self.content_changed_at = Some(now);
 		}
 
 		// A static scene can mean the producer is waiting for wl_buffer.release.
@@ -2482,7 +2521,7 @@ impl MoonshineCompositor {
 			&mut self.consumed_flag_pool,
 			4,
 			self.screen_dirty,
-			self.last_frame_sent_at.elapsed(),
+			now.saturating_duration_since(self.last_frame_sent_at),
 			|| {
 				if let Err(e) = self.display_handle.flush_clients() {
 					tracing::error!("Failed to flush scanout buffer releases: {e}");
@@ -2492,7 +2531,9 @@ impl MoonshineCompositor {
 		if self.log_stats {
 			self.released_scanout_buffers += tick.released as u64;
 		}
-		if self.log_stats && self.last_resource_summary.elapsed() >= std::time::Duration::from_secs(5) {
+		if self.log_stats
+			&& now.saturating_duration_since(self.last_resource_summary) >= std::time::Duration::from_secs(5)
+		{
 			let busy_pool_buffers = self
 				.buffer_pool
 				.iter()
@@ -2506,7 +2547,7 @@ impl MoonshineCompositor {
 				.filter(|(consumed, _, _)| !consumed.load(Ordering::Acquire))
 				.count();
 			let estimated_gpu_ms = self.gpu_timer.estimated_total_ms(self.composited_frames);
-			let elapsed_secs = self.last_resource_summary.elapsed().as_secs_f64();
+			let elapsed_secs = now.saturating_duration_since(self.last_resource_summary).as_secs_f64();
 			tracing::info!(
 				capture_path = ?self.capture_path, busy_pool_buffers, allocated_pool_buffers, busy_scanout_buffers,
 				compositor_gpu_timer_supported = self.gpu_timer.supported(),
@@ -2523,7 +2564,7 @@ impl MoonshineCompositor {
 				render_fence_wait_max_us = self.render_wait_max.as_micros() as u64,
 				render_fence_handoffs = self.render_fence_handoffs,
 				screen_dirty = self.screen_dirty,
-				last_capture_age_ms = self.last_frame_sent_at.elapsed().as_millis() as u64,
+				last_capture_age_ms = now.saturating_duration_since(self.last_frame_sent_at).as_millis() as u64,
 				held_scanout_buffers = self.held_scanout_buffers.len(),
 				scanout_buffer_map = self.scanout_buffer_map.len(),
 				retired_buffer_pools = self.retired_buffer_pools.len(),
@@ -2604,7 +2645,7 @@ impl MoonshineCompositor {
 			self.late_notification_frames = 0;
 			self.composited_frames = 0;
 			self.direct_rejections = [0; DirectReject::COUNT];
-			self.last_resource_summary = std::time::Instant::now();
+			self.last_resource_summary = now;
 			self.released_scanout_buffers = 0;
 		}
 		// Preserve the one-second keepalive for an actually static screen.
@@ -2656,7 +2697,7 @@ impl MoonshineCompositor {
 		// representable 1:1; otherwise GLES draws it as before.
 		// The same holds for a Steam notification (a small window above the
 		// game), composited as the layer below the cursor.
-		let cursor_presented = self.cursor.presented(std::time::Instant::now()).cloned();
+		let cursor_presented = self.cursor.presented(now).cloned();
 		let direct = match self.direct_scanout_source(cursor_presented.is_some()) {
 			Ok(source) => Ok((source, Default::default(), None)),
 			Err(DirectReject::Cursor | DirectReject::Notification)
@@ -2684,7 +2725,7 @@ impl MoonshineCompositor {
 			Ok((source, layers, hold)) => {
 				let late_notification = layers[0].is_some();
 				let late_cursor = layers[1].is_some();
-				match self.try_direct_scanout(&mut credit, send_callbacks, source, layers, hold) {
+				match self.try_direct_scanout(&mut credit, send_callbacks, now, source, layers, hold) {
 					Ok(()) => {
 						self.record_capture_path(if late_notification || late_cursor {
 							"direct+late"
@@ -3108,15 +3149,14 @@ impl MoonshineCompositor {
 	/// Send frame callbacks (on a refresh tick) and presentation feedback for
 	/// the frame just composited, and flush them to clients.
 	fn present(&mut self, mut feedback: OutputPresentationFeedback, send_callbacks: bool) {
+		let wl_now = self.clock.now();
 		if send_callbacks {
 			self.space.elements().for_each(|window| {
-				window.send_frame(
-					&self.output,
-					self.clock.now(),
-					Some(std::time::Duration::ZERO),
-					|_, _| Some(self.output.clone()),
-				);
+				window.send_frame(&self.output, wl_now, Some(std::time::Duration::ZERO), |_, _| {
+					Some(self.output.clone())
+				});
 			});
+			self.callbacks_pending = false;
 		}
 		let frame_period = self
 			.output
@@ -3124,7 +3164,7 @@ impl MoonshineCompositor {
 			.map(|m| std::time::Duration::from_nanos(1_000_000_000_000u64 / m.refresh.max(1) as u64))
 			.unwrap_or(std::time::Duration::from_millis(11));
 		feedback.presented::<smithay::utils::Time<Monotonic>, Monotonic>(
-			self.clock.now(),
+			wl_now,
 			presentation_refresh(self.capture_pacing, frame_period),
 			0,
 			smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::empty(
@@ -3200,6 +3240,7 @@ impl MoonshineCompositor {
 		&mut self,
 		credit: &mut Option<super::admission::CaptureCredit>,
 		send_callbacks: bool,
+		now: std::time::Instant,
 		source: DirectSource,
 		overlays: super::frame::FrameOverlays,
 		overlay_hold: Option<HeldBuffer>,
@@ -3284,12 +3325,7 @@ impl MoonshineCompositor {
 			composition_reason: None,
 		};
 		exported_frame.overlays = overlays;
-		let source_time = capture_source_time(
-			self.capture_pacing,
-			self.capture_deadline,
-			self.content_changed_at,
-			std::time::Instant::now(),
-		);
+		let source_time = capture_source_time(self.capture_pacing, self.capture_deadline, self.content_changed_at, now);
 		exported_frame.source_time = source_time;
 		exported_frame.vrr_capture = self.capture_pacing == crate::session::capture::CapturePacing::Vrr;
 
@@ -3316,18 +3352,19 @@ impl MoonshineCompositor {
 					self.captured_frames += 1;
 					self.direct_frames += 1;
 				}
-				self.capture_published(std::time::Instant::now(), source_time);
+				self.capture_published(now, source_time);
 			},
 		}
 
+		let wl_now = self.clock.now();
 		// Send frame callbacks to the client.
 		if send_callbacks {
-			window.send_frame(
-				&self.output,
-				self.clock.now(),
-				Some(std::time::Duration::ZERO),
-				|_, _| Some(self.output.clone()),
-			);
+			window.send_frame(&self.output, wl_now, Some(std::time::Duration::ZERO), |_, _| {
+				Some(self.output.clone())
+			});
+			if self.space.elements().count() <= 1 {
+				self.callbacks_pending = false;
+			}
 		}
 
 		// Drain and respond to wp_presentation_feedback callbacks.
@@ -3346,7 +3383,7 @@ impl MoonshineCompositor {
 			.map(|m| std::time::Duration::from_nanos(1_000_000_000_000u64 / m.refresh.max(1) as u64))
 			.unwrap_or(std::time::Duration::from_millis(11));
 		feedback.presented::<smithay::utils::Time<Monotonic>, Monotonic>(
-			self.clock.now(),
+			wl_now,
 			presentation_refresh(self.capture_pacing, frame_period),
 			0,
 			smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::empty(

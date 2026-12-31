@@ -562,6 +562,7 @@ impl CompositorHandler for MoonshineCompositor {
 
 		// Mark the screen as dirty so the next timer tick renders and sends a frame.
 		self.screen_dirty = true;
+		self.callbacks_pending = true;
 		self.commit_generation = self.commit_generation.wrapping_add(1);
 		// Commits are applied once their buffer is readable (`latch_when_ready`),
 		// so this is the moment new content became presentable. Only a new (or
@@ -673,7 +674,13 @@ impl CompositorHandler for MoonshineCompositor {
 
 	fn destroyed(&mut self, surface: &WlSurface) {
 		tracing::debug!(surface_id = ?surface.id(), "surface destroyed");
-		self.popups.cleanup();
+		if self.has_popups {
+			self.popups.cleanup();
+			self.has_popups = self.space.elements().any(|w| {
+				w.wl_surface()
+					.is_some_and(|s| smithay::desktop::PopupManager::popups_for_surface(&s).next().is_some())
+			});
+		}
 		self.screen_dirty = true;
 		if self.cursor.surface_destroyed(surface) {
 			tracing::debug!(
@@ -689,6 +696,9 @@ impl CompositorHandler for MoonshineCompositor {
 
 impl MoonshineCompositor {
 	fn popups_commit(&mut self, surface: &WlSurface) {
+		if !self.has_popups {
+			return;
+		}
 		self.popups.commit(surface);
 		if let Some(smithay::desktop::PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
 			&& !popup.is_initial_configure_sent()
@@ -2400,6 +2410,7 @@ impl XdgShellHandler for MoonshineCompositor {
 
 		let window = Window::new_wayland_window(surface);
 		self.space.map_element(window.clone(), (0, 0), false);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions. A native Wayland
 		// toplevel is mapped and opaque by definition; the X11-only
@@ -2505,8 +2516,9 @@ impl XdgShellHandler for MoonshineCompositor {
 
 	fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
 		surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
-		if let Err(error) = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
-			tracing::debug!(?error, "Unable to track popup");
+		match self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
+			Ok(()) => self.has_popups = true,
+			Err(error) => tracing::debug!(?error, "Unable to track popup"),
 		}
 		self.screen_dirty = true;
 	}
@@ -3050,6 +3062,7 @@ impl XwmHandler for MoonshineCompositor {
 		}
 		let win = Window::new_x11_window(window.clone());
 		self.space.map_element(win.clone(), (0, 0), true);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions.
 		let mut meta = self.x11_surface_metadata(&window);
@@ -3107,6 +3120,7 @@ impl XwmHandler for MoonshineCompositor {
 		// _NET_WM_STATE_FOCUSED.  Wine uses that property to determine
 		// the foreground window and only delivers input to it.
 		self.space.map_element(win.clone(), location, false);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions (override-redirect
 		// windows like dropdowns/menus are tracked but deprioritized).
