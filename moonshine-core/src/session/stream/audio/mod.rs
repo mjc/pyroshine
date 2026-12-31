@@ -529,6 +529,16 @@ pub(crate) struct PulseReconfigure {
 	applied: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
+struct DirectEndpoint {
+	generation: u64,
+	addr: std::net::SocketAddr,
+	/// Connected socket bound to the same local address with `SO_REUSEPORT` so
+	/// outgoing datagrams use the kernel's cached route (`sk_dst_cache`)
+	/// instead of running `ip_route_output_flow` on every audio packet.
+	/// Unconnected PINGs from a rebound client port still arrive on `socket`.
+	connected: Option<std::net::UdpSocket>,
+}
+
 /// Direct UDP send target shared between the audio packet handler (which owns
 /// PING discovery, pause barriers and QoS) and `audio-encode`, so encoded audio
 /// datagrams go straight out from the encoder thread without per-packet `Vec`
@@ -536,8 +546,9 @@ pub(crate) struct PulseReconfigure {
 pub(crate) struct DirectAudioTarget {
 	socket: std::net::UdpSocket,
 	authorization: AuthorizationReceiver,
-	endpoint: std::sync::Mutex<Option<(u64, std::net::SocketAddr)>>,
+	endpoint: std::sync::Mutex<Option<DirectEndpoint>>,
 	active_generation: std::sync::atomic::AtomicU64,
+	qos: std::sync::atomic::AtomicBool,
 	/// Packets queued onto the async fallback channel (e.g. after `WouldBlock`)
 	/// that have not yet been drained by the packet handler. While non-zero,
 	/// subsequent packets also route through the channel to preserve send order.
@@ -603,14 +614,22 @@ fn encode_sockaddr(addr: std::net::SocketAddr) -> (libc::sockaddr_storage, libc:
 	}
 }
 
-fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, packets: &[&[u8]]) -> DirectBatchOutcome {
+fn send_udp_batch(
+	socket: &std::net::UdpSocket,
+	addr: Option<std::net::SocketAddr>,
+	packets: &[&[u8]],
+) -> DirectBatchOutcome {
 	use std::os::fd::AsRawFd;
 
 	if packets.is_empty() {
 		return DirectBatchOutcome::Sent;
 	}
 	if packets.len() == 1 {
-		return match socket.send_to(packets[0], addr) {
+		let res = match addr {
+			Some(addr) => socket.send_to(packets[0], addr),
+			None => socket.send(packets[0]),
+		};
+		return match res {
 			Ok(_) => DirectBatchOutcome::Sent,
 			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => DirectBatchOutcome::FallbackFrom(0),
 			Err(e) => {
@@ -622,7 +641,7 @@ fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, pack
 
 	const MAX_BATCH: usize = 3;
 	debug_assert!(packets.len() <= MAX_BATCH);
-	let (mut storage, addr_len) = encode_sockaddr(addr);
+	let mut encoded = addr.map(encode_sockaddr);
 	let mut iovs = [libc::iovec {
 		iov_base: std::ptr::null_mut(),
 		iov_len: 0,
@@ -639,8 +658,13 @@ fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, pack
 				iov_base: pkt.as_ptr().cast_mut().cast(),
 				iov_len: pkt.len(),
 			};
-			msgs[i].msg_hdr.msg_name = (&raw mut storage).cast();
-			msgs[i].msg_hdr.msg_namelen = addr_len;
+			if let Some((storage, addr_len)) = encoded.as_mut() {
+				msgs[i].msg_hdr.msg_name = (storage as *mut libc::sockaddr_storage).cast();
+				msgs[i].msg_hdr.msg_namelen = *addr_len;
+			} else {
+				msgs[i].msg_hdr.msg_name = std::ptr::null_mut();
+				msgs[i].msg_hdr.msg_namelen = 0;
+			}
 			msgs[i].msg_hdr.msg_iov = &raw mut iovs[i];
 			msgs[i].msg_hdr.msg_iovlen = 1;
 			msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
@@ -650,8 +674,8 @@ fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, pack
 		}
 		loop {
 			// SAFETY: `fd` is a valid non-blocking UDP socket; `msgs[..chunk.len()]`,
-			// `iovs[..chunk.len()]`, `storage`, and every packet slice remain valid
-			// for the duration of the syscall and are not aliased mutably.
+			// `iovs[..chunk.len()]`, optional `encoded`, and every packet slice remain
+			// valid for the duration of the syscall and are not aliased mutably.
 			let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), chunk.len() as libc::c_uint, libc::MSG_DONTWAIT) };
 			if rc >= 0 {
 				let sent = rc as usize;
@@ -675,6 +699,65 @@ fn send_udp_batch(socket: &std::net::UdpSocket, addr: std::net::SocketAddr, pack
 	DirectBatchOutcome::Sent
 }
 
+async fn bind_reusable_udp(addr: (&str, u16)) -> std::io::Result<ReadableUdpSocket> {
+	let mut last_err = None;
+	for local in tokio::net::lookup_host(addr).await? {
+		let domain = socket2::Domain::for_address(local);
+		let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+		socket.set_reuse_address(true)?;
+		#[cfg(target_os = "linux")]
+		socket.set_reuse_port(true)?;
+		if let std::net::SocketAddr::V6(v6) = local
+			&& v6.ip().is_unspecified()
+		{
+			let _ = socket.set_only_v6(false);
+		}
+		socket.set_nonblocking(true)?;
+		match socket.bind(&local.into()) {
+			Ok(()) => {
+				let std_socket: std::net::UdpSocket = socket.into();
+				return ReadableUdpSocket::from_tokio(tokio::net::UdpSocket::from_std(std_socket)?);
+			},
+			Err(e) => last_err = Some(e),
+		}
+	}
+	Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address resolved")))
+}
+
+fn open_connected_audio_socket(
+	listener: &std::net::UdpSocket,
+	peer: std::net::SocketAddr,
+	qos: bool,
+) -> Option<std::net::UdpSocket> {
+	let local = listener.local_addr().ok()?;
+	let target = match (local, peer) {
+		(std::net::SocketAddr::V6(_), std::net::SocketAddr::V4(v4)) => {
+			std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+		},
+		_ => peer,
+	};
+	let socket = socket2::Socket::new(
+		socket2::Domain::for_address(local),
+		socket2::Type::DGRAM,
+		Some(socket2::Protocol::UDP),
+	)
+	.ok()?;
+	socket.set_reuse_address(true).ok()?;
+	#[cfg(target_os = "linux")]
+	socket.set_reuse_port(true).ok()?;
+	if let std::net::SocketAddr::V6(v6) = local
+		&& v6.ip().is_unspecified()
+	{
+		let _ = socket.set_only_v6(false);
+	}
+	socket.set_nonblocking(true).ok()?;
+	socket.bind(&local.into()).ok()?;
+	socket.connect(&target.into()).ok()?;
+	let std_socket: std::net::UdpSocket = socket.into();
+	crate::session::stream::qos::apply(&std_socket, crate::session::stream::qos::MediaClass::Audio, qos);
+	Some(std_socket)
+}
+
 impl DirectAudioTarget {
 	pub(crate) fn from_tokio(
 		socket: &impl std::os::fd::AsFd,
@@ -687,8 +770,18 @@ impl DirectAudioTarget {
 			authorization,
 			endpoint: std::sync::Mutex::new(None),
 			active_generation: std::sync::atomic::AtomicU64::new(0),
+			qos: std::sync::atomic::AtomicBool::new(false),
 			queued_backlog: std::sync::atomic::AtomicUsize::new(0),
 		})
+	}
+
+	pub(crate) fn set_qos(&self, enabled: bool) {
+		self.qos.store(enabled, std::sync::atomic::Ordering::Release);
+		if let Some(ep) = self.endpoint.lock().unwrap().as_ref()
+			&& let Some(connected) = ep.connected.as_ref()
+		{
+			crate::session::stream::qos::apply(connected, crate::session::stream::qos::MediaClass::Audio, enabled);
+		}
 	}
 
 	pub(crate) fn note_queued(&self) {
@@ -722,7 +815,21 @@ impl DirectAudioTarget {
 			&& let Some((discovered, addr)) = client_address
 			&& discovered == active_generation
 		{
-			*self.endpoint.lock().unwrap() = Some((active_generation, addr));
+			let already_connected = self
+				.endpoint
+				.lock()
+				.unwrap()
+				.as_ref()
+				.is_some_and(|ep| ep.generation == active_generation && ep.addr == addr && ep.connected.is_some());
+			if !already_connected {
+				let qos = self.qos.load(std::sync::atomic::Ordering::Acquire);
+				let connected = open_connected_audio_socket(&self.socket, addr, qos);
+				*self.endpoint.lock().unwrap() = Some(DirectEndpoint {
+					generation: active_generation,
+					addr,
+					connected,
+				});
+			}
 			self.active_generation
 				.store(active_generation, std::sync::atomic::Ordering::Release);
 		} else {
@@ -760,13 +867,17 @@ impl DirectAudioTarget {
 		// `publish(..., paused = true, ...)` cannot acknowledge Pause until any
 		// in-flight direct send to the old endpoint has completed.
 		let endpoint = self.endpoint.lock().unwrap();
-		let Some((endpoint_gen, addr)) = *endpoint else {
+		let Some(ep) = endpoint.as_ref() else {
 			return DirectBatchOutcome::Drop;
 		};
-		if endpoint_gen != generation {
+		if ep.generation != generation {
 			return DirectBatchOutcome::Drop;
 		}
-		send_udp_batch(&self.socket, addr, packets)
+		if let Some(connected) = ep.connected.as_ref() {
+			send_udp_batch(connected, None, packets)
+		} else {
+			send_udp_batch(&self.socket, Some(ep.addr), packets)
+		}
 	}
 }
 
@@ -889,7 +1000,7 @@ impl AudioStream {
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		if let AudioSource::Desktop { .. } = source {
-			let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
+			let udp_socket = bind_reusable_udp((address.as_str(), config.port))
 				.await
 				.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 			let microphone = bind_microphone(&config, &address).await;
@@ -923,7 +1034,7 @@ impl AudioStream {
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
 
-		let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
+		let udp_socket = bind_reusable_udp((address.as_str(), config.port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		let microphone = bind_microphone(&config, &address).await;
@@ -978,7 +1089,10 @@ impl AudioStream {
 		let direct_target = DirectAudioTarget::from_tokio(&self.udp_socket, authorization_rx.clone())
 			.inspect_err(|e| tracing::warn!("Direct audio UDP clone failed, using channel fallback: {e}"))
 			.ok()
-			.map(std::sync::Arc::new);
+			.map(|target| {
+				target.set_qos(context.qos);
+				std::sync::Arc::new(target)
+			});
 		let worker = WorkerGuard::register(&self.stop, SessionShutdownReason::AudioPacketHandlerStopped)?;
 		spawn_handle_audio_packets_with_direct(
 			packet_rx,
@@ -1177,6 +1291,9 @@ fn spawn_handle_audio_packets_with_direct(
 							paused = false;
 							demand.set(true);
 							crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Audio, qos);
+							if let Some(target) = &direct_target {
+								target.set_qos(qos);
+							}
 							publish_direct(started, paused, active_generation, client_address);
 							let _ = ready.send(());
 						},

@@ -1055,4 +1055,45 @@ mod tests {
 		auth_tx.send_replace(auth2);
 		assert_eq!(target.try_send(1, b"stale"), DirectSendOutcome::Drop);
 	}
+
+	#[tokio::test]
+	async fn connected_direct_audio_socket_delivers_and_keeps_listener_open_for_new_ports() {
+		use crate::session::authorization::StreamAuthorization;
+		use crate::session::stream::audio::bind_reusable_udp;
+		use std::time::Duration;
+
+		let listener = bind_reusable_udp(("127.0.0.1", 0)).await.unwrap();
+		let server_addr = listener.local_addr().unwrap();
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let rebound = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let auth = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let (_auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
+		let target = DirectAudioTarget::from_tokio(&listener, auth_rx).unwrap();
+
+		target.publish(true, false, 1, Some((1, client.local_addr().unwrap())));
+		assert!(target.endpoint.lock().unwrap().as_ref().unwrap().connected.is_some());
+		assert_eq!(target.try_send_batch(1, &[b"a", b"b", b"c"]), DirectBatchOutcome::Sent);
+		let mut buf = [0u8; 32];
+		for expected in [&b"a"[..], &b"b"[..], &b"c"[..]] {
+			let (len, from) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(&buf[..len], expected);
+			assert_eq!(from, server_addr);
+		}
+
+		// A datagram from a rebound client port still arrives on the unconnected listener.
+		rebound.send_to(b"PING", server_addr).await.unwrap();
+		let (len, from) = tokio::time::timeout(Duration::from_secs(1), listener.recv_from(&mut buf))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(&buf[..len], b"PING");
+		assert_eq!(from, rebound.local_addr().unwrap());
+
+		// Pause drops the connected socket.
+		target.publish(true, true, 1, None);
+		assert!(target.endpoint.lock().unwrap().is_none());
+	}
 }
