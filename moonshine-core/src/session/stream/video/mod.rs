@@ -784,7 +784,9 @@ impl VideoStream {
 		} = self;
 
 		// Apply QoS to UDP socket.
+		let mut socket = socket;
 		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
+		socket.set_qos(context.qos);
 
 		// Persistent gate for pipeline + packet handler.
 		let start = StartLatch::new();
@@ -943,6 +945,7 @@ fn spawn_handle_video_packets(
 					if !paused { client_address = None; }
 					paused = true;
 					demand.set(false);
+					socket.sync_peer(None);
 				},
 				message = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
 					match message {
@@ -958,6 +961,7 @@ fn spawn_handle_video_packets(
 							// BeginEpoch from the producer can enable delivery again.
 							paused = true;
 							demand.set(false);
+							socket.sync_peer(None);
 							let _ = ready.send(());
 						},
 						Ok(Some(VideoPacketMessage::BeginEpoch { context, generation, ready })) => {
@@ -971,6 +975,7 @@ fn spawn_handle_video_packets(
 								crate::session::stream::qos::MediaClass::Video,
 								context.qos,
 							);
+							socket.set_qos(context.qos);
 							let _ = ready.send(());
 						},
 						Ok(Some(VideoPacketMessage::Encoded(frame))) => {
@@ -1067,6 +1072,7 @@ fn spawn_handle_video_packets(
 								};
 								let result = match interrupted {
 									None => {
+										socket.sync_peer(None);
 										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
 										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
 										continue;
@@ -1082,8 +1088,10 @@ fn spawn_handle_video_packets(
 											paused = true;
 											demand.set(false);
 											client_address = None;
+											socket.sync_peer(None);
 										} else if authorization.borrow_and_update().generation() != active_generation {
 											demand.set(false);
+											socket.sync_peer(None);
 										}
 										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
 										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
@@ -1200,16 +1208,14 @@ fn spawn_handle_video_packets(
 			}
 			if delivery_changed {
 				let current = authorization.borrow();
-				demand.set(
-					deliverable(
-						client_address,
-						started && !paused,
-						active_generation,
-						current.generation(),
-					)
-					.is_some()
-						|| browser_deliverable(started && !paused, active_generation, &current),
+				let peer = deliverable(
+					client_address,
+					started && !paused,
+					active_generation,
+					current.generation(),
 				);
+				socket.sync_peer(peer);
+				demand.set(peer.is_some() || browser_deliverable(started && !paused, active_generation, &current));
 			}
 		}
 

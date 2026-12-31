@@ -464,12 +464,59 @@ fn sleep_until_direct(
 /// back-to-back creates a several-hundred-datagram microburst. GSO is retained,
 /// but its chunk boundaries are paced from encoded bytes, negotiated bitrate,
 /// and actual per-frame wire bytes.
+#[cfg(target_os = "linux")]
+fn send_gso_connected(socket: &std::net::UdpSocket, chunk: &[u8], segment_size: usize) -> std::io::Result<()> {
+	use std::os::fd::AsRawFd;
+
+	let mut iov = libc::iovec {
+		iov_base: chunk.as_ptr().cast_mut().cast(),
+		iov_len: chunk.len(),
+	};
+	#[repr(C, align(8))]
+	struct CmsgBuf([u8; 32]);
+	let mut cmsg_buf = CmsgBuf([0u8; 32]);
+	// SAFETY: `msghdr` is an all-zero-valid C struct populated below before use.
+	let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+	msg.msg_iov = &raw mut iov;
+	msg.msg_iovlen = 1;
+	if chunk.len() > segment_size {
+		let seg = u16::try_from(segment_size).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+		// SAFETY: `CMSG_SPACE(2)` is 24 bytes on 64-bit Linux, strictly within our 8-byte-aligned 32-byte buffer.
+		let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+		debug_assert!(cmsg_space <= cmsg_buf.0.len());
+		msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+		msg.msg_controllen = cmsg_space as _;
+		// SAFETY: `msg_control` is valid, 8-byte aligned, and large enough for one `u16` cmsg.
+		unsafe {
+			let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+			(*cmsg).cmsg_level = libc::SOL_UDP;
+			(*cmsg).cmsg_type = libc::UDP_SEGMENT;
+			(*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+			std::ptr::copy_nonoverlapping(
+				seg.to_ne_bytes().as_ptr(),
+				libc::CMSG_DATA(cmsg),
+				std::mem::size_of::<u16>(),
+			);
+		}
+	}
+	// SAFETY: `socket` is a valid connected non-blocking UDP socket; `iov`,
+	// `chunk`, and optional `cmsg_buf` remain valid for the duration of the syscall.
+	let rc = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const msg, libc::MSG_DONTWAIT) };
+	if rc >= 0 {
+		Ok(())
+	} else {
+		Err(std::io::Error::last_os_error())
+	}
+}
+
 pub(crate) struct UdpGsoSocket {
 	#[cfg(test)]
 	pub(super) faults: SendFaults,
 	#[cfg(test)]
 	chunk_starts: Vec<Instant>,
 	socket: ReadableUdpSocket,
+	connected: Option<(SocketAddr, ReadableUdpSocket)>,
+	qos: bool,
 	udp_state: UdpSocketState,
 	disable_gso: bool,
 	direct_pacing: bool,
@@ -485,7 +532,7 @@ impl std::os::fd::AsRawFd for UdpGsoSocket {
 
 impl UdpGsoSocket {
 	pub async fn new(address: &str, port: u16) -> Result<Self, ()> {
-		let socket = ReadableUdpSocket::bind((address, port))
+		let socket = ReadableUdpSocket::bind_reusable((address, port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
@@ -513,12 +560,49 @@ impl UdpGsoSocket {
 			#[cfg(test)]
 			chunk_starts: Vec::new(),
 			socket,
+			connected: None,
+			qos: false,
 			udp_state,
 			disable_gso,
 			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
 		})
+	}
+
+	pub(crate) fn set_qos(&mut self, enabled: bool) {
+		self.qos = enabled;
+		if let Some((_, connected)) = &self.connected {
+			crate::session::stream::qos::apply(
+				connected.as_std(),
+				crate::session::stream::qos::MediaClass::Video,
+				enabled,
+			);
+		}
+	}
+
+	/// Maintain a connected `SO_REUSEPORT` send socket for `peer` so outgoing
+	/// GSO sends reuse the kernel's cached route (`sk_dst_cache`) instead of
+	/// calling `ip_route_output_flow` on every chunk. Drops it when `peer` is `None`.
+	pub(crate) fn sync_peer(&mut self, peer: Option<SocketAddr>) {
+		let Some(addr) = peer else {
+			self.connected = None;
+			return;
+		};
+		if self.connected.as_ref().is_some_and(|(cur, _)| *cur == addr) {
+			return;
+		}
+		self.connected = None;
+		if let Some(std_socket) = ReadableUdpSocket::open_connected_peer(
+			self.socket.as_std(),
+			addr,
+			crate::session::stream::qos::MediaClass::Video,
+			self.qos,
+		) && let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_socket)
+			&& let Ok(readable) = ReadableUdpSocket::from_tokio(tokio_sock)
+		{
+			self.connected = Some((addr, readable));
+		}
 	}
 
 	/// Enable direct `clock_nanosleep` pacing when this socket is driven by a
@@ -700,6 +784,8 @@ impl UdpGsoSocket {
 			if gso_active {
 				outcome.attempted_datagrams += chunk_segments;
 				outcome.attempted_payload_bytes += chunk.len();
+				let connected = self.connected.as_ref().filter(|(cur, _)| *cur == addr).map(|(_, s)| s);
+				let active_socket = connected.unwrap_or(&self.socket);
 				let transmit = Transmit {
 					destination: addr,
 					ecn: None,
@@ -708,7 +794,7 @@ impl UdpGsoSocket {
 					src_ip: None,
 				};
 				let result = send_with_readiness(
-					&self.socket,
+					active_socket,
 					self.direct_pacing,
 					&mut should_stop,
 					&mut stats.would_block_events,
@@ -718,6 +804,14 @@ impl UdpGsoSocket {
 						if self.faults.reject_gso {
 							return Err(std::io::ErrorKind::InvalidInput.into());
 						}
+						#[cfg(target_os = "linux")]
+						let result = if let Some(conn) = connected {
+							send_gso_connected(conn.as_std(), chunk, shard_size)
+						} else {
+							self.udp_state
+								.try_send(UdpSockRef::from(self.socket.as_std()), &transmit)
+						};
+						#[cfg(not(target_os = "linux"))]
 						let result = self
 							.udp_state
 							.try_send(UdpSockRef::from(self.socket.as_std()), &transmit);
@@ -816,8 +910,10 @@ impl UdpGsoSocket {
 				}
 			}
 			// Use the same readiness and stall observation as raw GSO sends.
+			let connected = self.connected.as_ref().filter(|(cur, _)| *cur == addr).map(|(_, s)| s);
+			let active_socket = connected.unwrap_or(&self.socket);
 			let result = send_with_readiness(
-				&self.socket,
+				active_socket,
 				self.direct_pacing,
 				should_stop,
 				would_block,
@@ -827,15 +923,18 @@ impl UdpGsoSocket {
 					if self.faults.fail_after.is_some_and(|n| outcome.submitted_datagrams >= n) {
 						return Err(std::io::ErrorKind::NetworkUnreachable.into());
 					}
-					socket2::SockRef::from(self.socket.as_std())
-						.send_to(shard, &addr.into())
-						.and_then(|n| {
-							if n == shard.len() {
-								Ok(())
-							} else {
-								Err(std::io::ErrorKind::WriteZero.into())
-							}
-						})
+					let res = if let Some(conn) = connected {
+						socket2::SockRef::from(conn.as_std()).send(shard)
+					} else {
+						socket2::SockRef::from(self.socket.as_std()).send_to(shard, &addr.into())
+					};
+					res.and_then(|n| {
+						if n == shard.len() {
+							Ok(())
+						} else {
+							Err(std::io::ErrorKind::WriteZero.into())
+						}
+					})
 				},
 			)
 			.await?;
@@ -870,6 +969,8 @@ mod tests {
 				faults: SendFaults::default(),
 				chunk_starts: Vec::new(),
 				socket: raw_socket,
+				connected: None,
+				qos: false,
 				udp_state,
 				disable_gso,
 				direct_pacing: false,
@@ -1622,5 +1723,57 @@ mod tests {
 		assert!(scheduled >= Duration::from_millis(55), "scheduled={scheduled:?}");
 		assert!(!rebased);
 		assert_eq!(lateness, Duration::ZERO);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn connected_video_gso_socket_delivers_and_keeps_listener_open() {
+		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let rebound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let peer = client.local_addr().unwrap();
+		let mut sender = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let server_addr = sender.local_addr().unwrap();
+
+		sender.sync_peer(Some(peer));
+		assert!(sender.connected.is_some());
+
+		let mut batch = test_batch(4, 1200, 4800);
+		for (i, byte) in batch.as_bytes_mut().iter_mut().enumerate() {
+			*byte = (i / 1200 + 1) as u8;
+		}
+		let stats = sender.send_batch(&mut batch, peer, None).await;
+		assert_eq!(stats.outcome.submitted_datagrams, 4);
+		assert_eq!(stats.outcome.failed_datagrams, 0);
+
+		let mut buf = [0u8; 2048];
+		for expected_tag in 1u8..=4 {
+			let (len, from) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(len, 1200);
+			assert_eq!(from, server_addr);
+			assert!(buf[..len].iter().all(|&b| b == expected_tag));
+		}
+
+		// Rebound client port PING still reaches the unconnected listener.
+		rebound.send_to(b"PING", server_addr).await.unwrap();
+		let (len, from) = tokio::time::timeout(Duration::from_secs(1), sender.recv_from(&mut buf))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(&buf[..len], b"PING");
+		assert_eq!(from, rebound.local_addr().unwrap());
+
+		// Also verify non-GSO fallback send() on the connected socket.
+		sender.force_no_gso_for_test();
+		let mut fallback_batch = test_batch(2, 1000, 2000);
+		let fb_stats = sender.send_batch(&mut fallback_batch, peer, None).await;
+		assert_eq!(fb_stats.per_shard_sends, 2);
+		assert_eq!(fb_stats.outcome.failed_datagrams, 0);
+
+		// Clearing peer drops the connected socket.
+		sender.sync_peer(None);
+		assert!(sender.connected.is_none());
 	}
 }

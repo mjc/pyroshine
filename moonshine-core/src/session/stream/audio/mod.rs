@@ -700,28 +700,7 @@ fn send_udp_batch(
 }
 
 async fn bind_reusable_udp(addr: (&str, u16)) -> std::io::Result<ReadableUdpSocket> {
-	let mut last_err = None;
-	for local in tokio::net::lookup_host(addr).await? {
-		let domain = socket2::Domain::for_address(local);
-		let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-		socket.set_reuse_address(true)?;
-		#[cfg(target_os = "linux")]
-		socket.set_reuse_port(true)?;
-		if let std::net::SocketAddr::V6(v6) = local
-			&& v6.ip().is_unspecified()
-		{
-			let _ = socket.set_only_v6(false);
-		}
-		socket.set_nonblocking(true)?;
-		match socket.bind(&local.into()) {
-			Ok(()) => {
-				let std_socket: std::net::UdpSocket = socket.into();
-				return ReadableUdpSocket::from_tokio(tokio::net::UdpSocket::from_std(std_socket)?);
-			},
-			Err(e) => last_err = Some(e),
-		}
-	}
-	Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address resolved")))
+	ReadableUdpSocket::bind_reusable(addr).await
 }
 
 fn open_connected_audio_socket(
@@ -729,33 +708,7 @@ fn open_connected_audio_socket(
 	peer: std::net::SocketAddr,
 	qos: bool,
 ) -> Option<std::net::UdpSocket> {
-	let local = listener.local_addr().ok()?;
-	let target = match (local, peer) {
-		(std::net::SocketAddr::V6(_), std::net::SocketAddr::V4(v4)) => {
-			std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-		},
-		_ => peer,
-	};
-	let socket = socket2::Socket::new(
-		socket2::Domain::for_address(local),
-		socket2::Type::DGRAM,
-		Some(socket2::Protocol::UDP),
-	)
-	.ok()?;
-	socket.set_reuse_address(true).ok()?;
-	#[cfg(target_os = "linux")]
-	socket.set_reuse_port(true).ok()?;
-	if let std::net::SocketAddr::V6(v6) = local
-		&& v6.ip().is_unspecified()
-	{
-		let _ = socket.set_only_v6(false);
-	}
-	socket.set_nonblocking(true).ok()?;
-	socket.bind(&local.into()).ok()?;
-	socket.connect(&target.into()).ok()?;
-	let std_socket: std::net::UdpSocket = socket.into();
-	crate::session::stream::qos::apply(&std_socket, crate::session::stream::qos::MediaClass::Audio, qos);
-	Some(std_socket)
+	ReadableUdpSocket::open_connected_peer(listener, peer, crate::session::stream::qos::MediaClass::Audio, qos)
 }
 
 impl DirectAudioTarget {

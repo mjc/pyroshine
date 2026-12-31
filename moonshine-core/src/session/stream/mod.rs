@@ -152,6 +152,72 @@ impl ReadableUdpSocket {
 		Self::from_tokio(socket)
 	}
 
+	/// Bind a UDP socket with `SO_REUSEADDR` and (on Linux) `SO_REUSEPORT` so a
+	/// per-peer connected send socket can share the same local address and cache
+	/// the kernel route (`sk_dst_cache`) while PINGs from rebound client ports
+	/// still arrive on this unconnected listener.
+	pub(crate) async fn bind_reusable(addr: (&str, u16)) -> std::io::Result<Self> {
+		let mut last_err = None;
+		for local in tokio::net::lookup_host(addr).await? {
+			let domain = socket2::Domain::for_address(local);
+			let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+			socket.set_reuse_address(true)?;
+			#[cfg(target_os = "linux")]
+			socket.set_reuse_port(true)?;
+			if let std::net::SocketAddr::V6(v6) = local
+				&& v6.ip().is_unspecified()
+			{
+				let _ = socket.set_only_v6(false);
+			}
+			socket.set_nonblocking(true)?;
+			match socket.bind(&local.into()) {
+				Ok(()) => {
+					let std_socket: std::net::UdpSocket = socket.into();
+					return Self::from_tokio(tokio::net::UdpSocket::from_std(std_socket)?);
+				},
+				Err(e) => last_err = Some(e),
+			}
+		}
+		Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address resolved")))
+	}
+
+	/// Open a non-blocking UDP socket bound to `listener.local_addr()` with
+	/// `SO_REUSEPORT`, connected to `peer`, and configured with `qos`.
+	pub(crate) fn open_connected_peer(
+		listener: &std::net::UdpSocket,
+		peer: std::net::SocketAddr,
+		class: qos::MediaClass,
+		qos_enabled: bool,
+	) -> Option<std::net::UdpSocket> {
+		let local = listener.local_addr().ok()?;
+		let target = match (local, peer) {
+			(std::net::SocketAddr::V6(_), std::net::SocketAddr::V4(v4)) => {
+				std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+			},
+			_ => peer,
+		};
+		let socket = socket2::Socket::new(
+			socket2::Domain::for_address(local),
+			socket2::Type::DGRAM,
+			Some(socket2::Protocol::UDP),
+		)
+		.ok()?;
+		socket.set_reuse_address(true).ok()?;
+		#[cfg(target_os = "linux")]
+		socket.set_reuse_port(true).ok()?;
+		if let std::net::SocketAddr::V6(v6) = local
+			&& v6.ip().is_unspecified()
+		{
+			let _ = socket.set_only_v6(false);
+		}
+		socket.set_nonblocking(true).ok()?;
+		socket.bind(&local.into()).ok()?;
+		socket.connect(&target.into()).ok()?;
+		let std_socket: std::net::UdpSocket = socket.into();
+		qos::apply(&std_socket, class, qos_enabled);
+		Some(std_socket)
+	}
+
 	pub(crate) fn from_tokio(socket: tokio::net::UdpSocket) -> std::io::Result<Self> {
 		let std_socket = socket.into_std()?;
 		std_socket.set_nonblocking(true)?;
