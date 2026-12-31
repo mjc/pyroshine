@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
 use fec_rs::galois;
-use opus1::{Application, Bitrate, SampleRate, multistream::MultistreamEncoder};
+use opus1::{Application, Bitrate, Channels, OpusEncoder, SampleRate, multistream::MultistreamEncoder};
 use tokio::sync::mpsc;
 
-use crate::crypto::encrypt_cbc_in_place;
+use crate::crypto::CbcAes128;
 use crate::session::SessionKeysReceiver;
 use crate::session::keys::RemoteInputKeyId;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
@@ -181,13 +181,68 @@ pub(super) fn opus_bitrate(stream_config: &OpusStreamConfig, packet_duration_ms:
 		.min((MAX_OPUS_PAYLOAD_SIZE as u32 * 8 * 1000) / packet_duration_ms.max(1))
 }
 
+/// Uses single-stream [`OpusEncoder`] directly for identity-mapped stereo
+/// (`streams == 1, coupled_streams == 1, mapping == [0, 1]`), avoiding
+/// `MultistreamEncoder`'s per-frame PCM copy, rate allocation, and
+/// `Repacketizer` pass, while keeping [`MultistreamEncoder`] for surround layouts.
+enum AudioOpusEncoder {
+	Stereo(Box<OpusEncoder>),
+	Multistream(Box<MultistreamEncoder>),
+}
+
+impl AudioOpusEncoder {
+	fn encode(&mut self, pcm: &[f32], frame_size: usize, output: &mut [u8]) -> Result<usize, opus1::Error> {
+		match self {
+			Self::Stereo(enc) => enc.encode(pcm, frame_size, output),
+			Self::Multistream(enc) => enc.encode(pcm, frame_size, output),
+		}
+	}
+
+	fn reset_state(&mut self) {
+		match self {
+			Self::Stereo(enc) => enc.reset_state(),
+			Self::Multistream(enc) => enc.reset_state(),
+		}
+	}
+
+	#[cfg(test)]
+	fn complexity(&self) -> u8 {
+		match self {
+			Self::Stereo(enc) => enc.complexity(),
+			Self::Multistream(enc) => enc.complexity(),
+		}
+	}
+}
+
 fn create_encoder(
 	sample_rate: u32,
 	stream_config: &OpusStreamConfig,
 	packet_duration_ms: u32,
 	opus_complexity: i32,
-) -> Result<MultistreamEncoder, ()> {
+) -> Result<AudioOpusEncoder, ()> {
 	let sample_rate = SampleRate::try_from(sample_rate).map_err(|e| tracing::warn!("Invalid Opus sample rate: {e}"))?;
+	let complexity = u8::try_from(opus_complexity).unwrap_or(u8::MAX);
+	let bitrate = opus_bitrate(stream_config, packet_duration_ms);
+	let bitrate = NonZeroU32::new(bitrate).ok_or_else(|| tracing::warn!("Opus bitrate must be nonzero"))?;
+
+	if stream_config.channels as usize == 2
+		&& stream_config.streams == 1
+		&& stream_config.coupled_streams == 1
+		&& stream_config.mapping[..2] == [0, 1]
+	{
+		let mut encoder = OpusEncoder::new(sample_rate, Channels::Stereo, Application::RestrictedLowDelay)
+			.map_err(|e| tracing::warn!("Failed to create stereo audio encoder: {e}"))?;
+		encoder.set_complexity(complexity).map_err(|e| {
+			tracing::warn!(
+				complexity = opus_complexity,
+				"Failed to set Opus encoder complexity: {e}"
+			)
+		})?;
+		encoder.set_vbr(false);
+		encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate));
+		return Ok(AudioOpusEncoder::Stereo(Box::new(encoder)));
+	}
+
 	let mut encoder = MultistreamEncoder::new(
 		sample_rate,
 		stream_config.channels as usize,
@@ -197,19 +252,15 @@ fn create_encoder(
 		Application::RestrictedLowDelay,
 	)
 	.map_err(|e| tracing::warn!("Failed to create audio encoder: {e}"))?;
-	encoder
-		.set_complexity(u8::try_from(opus_complexity).unwrap_or(u8::MAX))
-		.map_err(|e| {
-			tracing::warn!(
-				complexity = opus_complexity,
-				"Failed to set Opus encoder complexity: {e}"
-			)
-		})?;
+	encoder.set_complexity(complexity).map_err(|e| {
+		tracing::warn!(
+			complexity = opus_complexity,
+			"Failed to set Opus encoder complexity: {e}"
+		)
+	})?;
 	encoder.set_vbr(false);
-	let bitrate = opus_bitrate(stream_config, packet_duration_ms);
-	let bitrate = NonZeroU32::new(bitrate).ok_or_else(|| tracing::warn!("Opus bitrate must be nonzero"))?;
 	encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate));
-	Ok(encoder)
+	Ok(AudioOpusEncoder::Multistream(Box::new(encoder)))
 }
 
 /// GameStream audio AES-CBC IV: big-endian `rikeyid + RTP sequence number`,
@@ -232,7 +283,7 @@ impl AudioEncoderInner {
 		packet_duration_ms: u32,
 		frame_rx: super::AudioFrameReceiver,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		mut encoder: MultistreamEncoder,
+		mut encoder: AudioOpusEncoder,
 		keys_rx: SessionKeysReceiver,
 		mut encrypt: bool,
 		packet_tx: mpsc::Sender<AudioPacketMessage>,
@@ -247,6 +298,7 @@ impl AudioEncoderInner {
 		// than at `StartB`, which may arrive after a newer resume published other
 		// keys; that resume's PLAY then reconfigures with its own snapshot.
 		let mut keys = keys_rx.borrow().clone();
+		let mut cbc_cipher = CbcAes128::new(keys.key().as_bytes()).ok();
 		// Reconfiguration is served before `StartB` (a reconnect may negotiate
 		// with a session whose client never sent it); encoding is not.
 		let mut started = false;
@@ -340,6 +392,7 @@ impl AudioEncoderInner {
 					encrypt = command.context.encrypt_audio;
 					generation = command.generation;
 					keys = command.keys;
+					cbc_cipher = CbcAes128::new(keys.key().as_bytes()).ok();
 					sequence_number = 0;
 					rtp_clock = AudioRtpClock::new(command.context.packet_duration_ms);
 					parity.fill([0; MAX_SHARD_SIZE]);
@@ -409,7 +462,11 @@ impl AudioEncoderInner {
 
 			let payload_len = if encrypt {
 				let iv = audio_iv(keys.key_id(), sequence_number);
-				match encrypt_cbc_in_place(payload, encoded_size, keys.key().as_bytes(), &iv) {
+				let encrypted = match cbc_cipher.as_ref() {
+					Some(cipher) => cipher.encrypt_in_place(payload, encoded_size, &iv),
+					None => Err("Invalid CBC key length".to_string()),
+				};
+				match encrypted {
 					Ok(size) => size,
 					Err(e) => {
 						tracing::warn!("Failed to encrypt audio: {e}");
@@ -492,11 +549,42 @@ mod tests {
 		for complexity in [0, 6, 10] {
 			let stream = &super::super::OPUS_HIGH_STEREO;
 			let mut encoder = create_encoder(48_000, stream, 10, complexity).unwrap();
+			assert!(matches!(encoder, AudioOpusEncoder::Stereo(_)));
 			assert_eq!(encoder.complexity(), complexity as u8);
 			let pcm = vec![0.0f32; 480];
 			let mut encoded = [0u8; MAX_OPUS_PAYLOAD_SIZE];
 			assert!(encoder.encode(&pcm, pcm.len() / 2, &mut encoded).unwrap() > 0);
 		}
+	}
+
+	#[test]
+	fn direct_stereo_encoder_matches_multistream_cbr_size_and_decodes_cleanly() {
+		let stream = &super::super::OPUS_HIGH_STEREO;
+		let mut direct = create_encoder(48_000, stream, 5, 6).unwrap();
+		assert!(matches!(direct, AudioOpusEncoder::Stereo(_)));
+		let mut ms =
+			MultistreamEncoder::new(SampleRate::Hz48000, 2, 1, 1, &[0, 1], Application::RestrictedLowDelay).unwrap();
+		ms.set_complexity(6).unwrap();
+		ms.set_vbr(false);
+		ms.set_bitrate(Bitrate::BitsPerSecond(
+			NonZeroU32::new(opus_bitrate(stream, 5)).unwrap(),
+		));
+		let mut decoder = opus1::multistream::MultistreamDecoder::new(SampleRate::Hz48000, 2, 1, 1, &[0, 1]).unwrap();
+		let mut pcm = vec![0.0f32; 240 * 2];
+		for (i, sample) in pcm.iter_mut().enumerate() {
+			*sample = ((i as f32) * 0.03).sin() * 0.5;
+		}
+		let mut direct_out = [0u8; MAX_OPUS_PAYLOAD_SIZE];
+		let mut ms_out = [0u8; MAX_OPUS_PAYLOAD_SIZE];
+		let direct_len = direct.encode(&pcm, 240, &mut direct_out).unwrap();
+		let ms_len = ms.encode(&pcm, 240, &mut ms_out).unwrap();
+		assert_eq!(direct_len, ms_len);
+		assert_eq!(&direct_out[..direct_len], &ms_out[..ms_len]);
+		let mut decoded = vec![0.0f32; 240 * 2];
+		assert_eq!(
+			decoder.decode(&direct_out[..direct_len], 240, &mut decoded).unwrap(),
+			240
+		);
 	}
 
 	#[test]

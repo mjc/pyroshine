@@ -1,6 +1,7 @@
 use aes::cipher::Array;
 use aes::cipher::BlockModeDecrypt;
 use aes::cipher::BlockModeEncrypt;
+use aes::cipher::InnerIvInit;
 use aes::cipher::KeyIvInit;
 use aes_gcm::{
 	Aes128Gcm, Key,
@@ -42,15 +43,34 @@ pub(crate) fn decrypt(ciphertext: &[u8], key: &[u8], iv: &[u8], tag: &[u8]) -> R
 	Ok(plaintext)
 }
 
+/// Cached AES-128 key schedule for repeated AES-128-CBC packet encryption.
+pub(crate) struct CbcAes128 {
+	cipher: aes::Aes128,
+}
+
+impl CbcAes128 {
+	pub(crate) fn new(key: &[u8]) -> Result<Self, String> {
+		let key: &Array<u8, _> = key.try_into().map_err(|_| "Invalid CBC key length")?;
+		Ok(Self {
+			cipher: aes::Aes128::new(key),
+		})
+	}
+
+	/// Encrypt the first `len` bytes in place. The buffer needs room for PKCS#7 padding.
+	pub(crate) fn encrypt_in_place(&self, buffer: &mut [u8], len: usize, iv: &[u8]) -> Result<usize, String> {
+		let iv: &Array<u8, _> = iv.try_into().map_err(|_| "Invalid CBC IV length")?;
+		let cipher = cbc::Encryptor::inner_iv_init(&self.cipher, iv);
+		let ct = cipher
+			.encrypt_padded::<Pkcs7>(buffer, len)
+			.map_err(|_| "Buffer too small for CBC encryption")?;
+		Ok(ct.len())
+	}
+}
+
 /// Encrypt the first `len` bytes in place. The buffer needs room for PKCS#7 padding.
+#[cfg(test)]
 pub(crate) fn encrypt_cbc_in_place(buffer: &mut [u8], len: usize, key: &[u8], iv: &[u8]) -> Result<usize, String> {
-	let key: &Array<u8, _> = key.try_into().map_err(|_| "Invalid CBC key length")?;
-	let iv: &Array<u8, _> = iv.try_into().map_err(|_| "Invalid CBC IV length")?;
-	let cipher = cbc::Encryptor::<aes::Aes128>::new(key, iv);
-	let ct = cipher
-		.encrypt_padded::<Pkcs7>(buffer, len)
-		.map_err(|_| "Buffer too small for CBC encryption")?;
-	Ok(ct.len())
+	CbcAes128::new(key)?.encrypt_in_place(buffer, len, iv)
 }
 
 #[cfg(test)]
