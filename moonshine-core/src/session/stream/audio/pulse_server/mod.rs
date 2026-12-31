@@ -250,32 +250,118 @@ pub(crate) struct PulseServer {
 	epoch: time::Instant,
 }
 
-/// Serialize a PulseAudio `Command::Request` directly into `outgoing` via a
-/// stack buffer instead of `pulse::write_command_message`'s `Cursor<Vec<u8>>`,
-/// eliminating per-tick `malloc`/`realloc`/`free` churn at 200 Hz.
-fn write_request_message(
+/// Serialize a PulseAudio `Command::Request` directly into `outgoing` as a
+/// fixed 40-byte frame (20-byte descriptor + 4 tag-prefixed big-endian u32s),
+/// avoiding `Cursor`/`TagStructWriter` overhead at 200 Hz.
+fn write_request_message(outgoing: &mut BytesMut, channel: u32, length: u32) {
+	const COMMAND_REQUEST: u32 = 61;
+	let mut buf = [0u8; 40];
+	// Descriptor: length=20, channel=u32::MAX, offset=0, flags=0.
+	buf[0..4].copy_from_slice(&20u32.to_be_bytes());
+	buf[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+	// Tagstruct: U32(Command::Request), U32(seq=u32::MAX), U32(channel), U32(length).
+	buf[20] = b'L';
+	buf[21..25].copy_from_slice(&COMMAND_REQUEST.to_be_bytes());
+	buf[25] = b'L';
+	buf[26..30].copy_from_slice(&u32::MAX.to_be_bytes());
+	buf[30] = b'L';
+	buf[31..35].copy_from_slice(&channel.to_be_bytes());
+	buf[35] = b'L';
+	buf[36..40].copy_from_slice(&length.to_be_bytes());
+	outgoing.extend_from_slice(&buf);
+}
+
+/// Serialize a `PlaybackLatency` reply directly into `outgoing` as a fixed
+/// 103-byte frame, echoing the client's 9-byte tagged `local_time` timeval
+/// without `SystemTime` conversion or scratch-buffer copies.
+#[allow(clippy::too_many_arguments)]
+fn write_playback_latency_reply(
 	outgoing: &mut BytesMut,
-	channel: u32,
-	length: u32,
-	protocol_version: u16,
-) -> Result<(), pulse::ProtocolError> {
-	let mut payload = [0u8; 64];
-	let mut cursor = Cursor::new(&mut payload[..]);
-	pulse::Command::Request(pulse::Request { channel, length }).write_tag_prefixed(
-		u32::MAX,
-		&mut cursor,
-		protocol_version,
-	)?;
-	let payload_len = cursor.position() as usize;
-	let desc = pulse::Descriptor {
-		length: payload_len as u32,
-		channel: u32::MAX,
-		offset: 0,
-		flags: pulse::DescriptorFlags::empty(),
-	};
-	pulse::write_descriptor(&mut ClientWriter(outgoing), &desc)?;
-	outgoing.extend_from_slice(&payload[..payload_len]);
-	Ok(())
+	seq: u32,
+	playing: bool,
+	local_time_tagged: &[u8; 9],
+	remote_time: time::SystemTime,
+	write_offset: i64,
+	read_offset: i64,
+	playing_for: u64,
+) {
+	const COMMAND_REPLY: u32 = 2;
+	const SINK_USEC: u64 = 10_000;
+	let remote = remote_time.duration_since(time::UNIX_EPOCH).unwrap_or_default();
+	let remote_secs = remote.as_secs() as u32;
+	let remote_usecs = remote.subsec_micros();
+
+	let mut buf = [0u8; 103];
+	// Descriptor: length=83, channel=u32::MAX, offset=0, flags=0.
+	buf[0..4].copy_from_slice(&83u32.to_be_bytes());
+	buf[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+	// Command::Reply + seq.
+	buf[20] = b'L';
+	buf[21..25].copy_from_slice(&COMMAND_REPLY.to_be_bytes());
+	buf[25] = b'L';
+	buf[26..30].copy_from_slice(&seq.to_be_bytes());
+	// sink_usec, source_usec (0), playing.
+	buf[30] = b'U';
+	buf[31..39].copy_from_slice(&SINK_USEC.to_be_bytes());
+	buf[39] = b'U';
+	// buf[40..48] is already 0 (source_usec = 0).
+	buf[48] = if playing { b'1' } else { b'0' };
+	// local_time (already 'T' + secs + usecs), remote_time.
+	buf[49..58].copy_from_slice(local_time_tagged);
+	buf[58] = b'T';
+	buf[59..63].copy_from_slice(&remote_secs.to_be_bytes());
+	buf[63..67].copy_from_slice(&remote_usecs.to_be_bytes());
+	// write_offset (i64), read_offset (i64), underrun_for (u64::MAX), playing_for (u64).
+	buf[67] = b'r';
+	buf[68..76].copy_from_slice(&write_offset.to_be_bytes());
+	buf[76] = b'r';
+	buf[77..85].copy_from_slice(&read_offset.to_be_bytes());
+	buf[85] = b'R';
+	buf[86..94].copy_from_slice(&u64::MAX.to_be_bytes());
+	buf[94] = b'R';
+	buf[95..103].copy_from_slice(&playing_for.to_be_bytes());
+	outgoing.extend_from_slice(&buf);
+}
+
+/// Fast path for `Command::GetPlaybackLatency` (24-byte fixed tagstruct),
+/// polled frequently by `winepulse`. Returns `true` when handled directly.
+fn try_handle_get_playback_latency(
+	playback_streams: &BTreeMap<u32, PlaybackStream>,
+	outgoing: &mut BytesMut,
+	payload: &[u8],
+) -> Result<bool, Error> {
+	const COMMAND_GET_PLAYBACK_LATENCY: u32 = 14;
+	if payload.len() != 24 || payload[0] != b'L' || payload[5] != b'L' || payload[10] != b'L' || payload[15] != b'T' {
+		return Ok(false);
+	}
+	let cmd = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+	if cmd != COMMAND_GET_PLAYBACK_LATENCY {
+		return Ok(false);
+	}
+	// The general decoder normalizes a timeval whose microseconds exceed one
+	// second. Let it handle that case rather than echoing a different value.
+	let usecs = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+	if usecs >= 1_000_000 {
+		return Ok(false);
+	}
+	let seq = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+	let channel = u32::from_be_bytes([payload[11], payload[12], payload[13], payload[14]]);
+	if let Some(stream) = playback_streams.get(&channel) {
+		let local_time_tagged: &[u8; 9] = payload[15..24].try_into().unwrap();
+		write_playback_latency_reply(
+			outgoing,
+			seq,
+			matches!(stream.state, StreamState::Playing),
+			local_time_tagged,
+			time::SystemTime::now(),
+			stream.write_offset as i64,
+			stream.read_offset as i64,
+			stream.played_bytes,
+		);
+	} else {
+		pulse::write_error(&mut ClientWriter(outgoing), seq, &pulse::PulseError::NoEntity)?;
+	}
+	Ok(true)
 }
 
 /// Mirrors `pa_memblockq_pop_missing`.
@@ -760,35 +846,44 @@ impl PulseServer {
 					// `split_to().freeze()` so `client.incoming` stays uniquely owned
 					// and reuses its backing allocation without reallocating.
 					if desc.channel == u32::MAX {
-						let parsed = pulse::Command::read_tag_prefixed(
-							&mut Cursor::new(&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len]),
-							client.protocol_version,
-						);
-						client.incoming.advance(frame_len);
+						let handled = try_handle_get_playback_latency(
+							&client.playback_streams,
+							&mut client.outgoing,
+							&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len],
+						)?;
+						if handled {
+							client.incoming.advance(frame_len);
+						} else {
+							let parsed = pulse::Command::read_tag_prefixed(
+								&mut Cursor::new(&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len]),
+								client.protocol_version,
+							);
+							client.incoming.advance(frame_len);
 
-						let (seq, cmd) = match parsed {
-							Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
-								tracing::warn!("Unimplemented PA command: {:?}", cmd);
-								pulse::write_error(
-									&mut ClientWriter(&mut client.outgoing),
-									seq,
-									&pulse::PulseError::NotImplemented,
-								)?;
-								continue;
-							},
-							v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
-						};
+							let (seq, cmd) = match parsed {
+								Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
+									tracing::warn!("Unimplemented PA command: {:?}", cmd);
+									pulse::write_error(
+										&mut ClientWriter(&mut client.outgoing),
+										seq,
+										&pulse::PulseError::NotImplemented,
+									)?;
+									continue;
+								},
+								v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
+							};
 
-						match commands::handle_command(client, &mut self.server_state, seq, cmd) {
-							Ok(()) => (),
-							Err(e) => {
-								let _ = pulse::write_error(
-									&mut ClientWriter(&mut client.outgoing),
-									seq,
-									&pulse::PulseError::Internal,
-								);
-								return Err(e);
-							},
+							match commands::handle_command(client, &mut self.server_state, seq, cmd) {
+								Ok(()) => (),
+								Err(e) => {
+									let _ = pulse::write_error(
+										&mut ClientWriter(&mut client.outgoing),
+										seq,
+										&pulse::PulseError::Internal,
+									);
+									return Err(e);
+								},
+							}
 						}
 					} else {
 						let write_result = commands::handle_stream_write(
@@ -869,51 +964,47 @@ impl PulseServer {
 	/// Flush a client's pending outgoing data, managing `WRITABLE` interest and
 	/// dropping clients that are stuck or whose socket has failed.
 	fn flush_client(&mut self, client_token: mio::Token) {
-		let remove = {
-			let client = match self.clients.get_mut(&client_token) {
-				Some(client) => client,
-				None => return,
-			};
-
-			if client.outgoing.len() > MAX_OUTGOING_BUFFER {
-				tracing::warn!(
-					"PulseAudio client {} is stuck (outgoing buffer {} B exceeds cap), dropping",
-					client.id,
-					MAX_OUTGOING_BUFFER,
-				);
-				true
-			} else {
-				match client.flush() {
-					FlushResult::Done => {
-						if client.writable_registered {
-							client.writable_registered = false;
-							let _ = self.poll.registry().reregister(
-								&mut client.socket,
-								client_token,
-								mio::Interest::READABLE,
-							);
-						}
-						false
-					},
-					FlushResult::Blocked => {
-						if !client.writable_registered {
-							client.writable_registered = true;
-							let _ = self.poll.registry().reregister(
-								&mut client.socket,
-								client_token,
-								mio::Interest::READABLE | mio::Interest::WRITABLE,
-							);
-						}
-						false
-					},
-					FlushResult::Dead => true,
-				}
-			}
+		let Some(client) = self.clients.get_mut(&client_token) else {
+			return;
 		};
-
+		let remove = Self::flush_client_state(self.poll.registry(), client_token, client);
 		if remove && let Some(mut client) = self.clients.remove(&client_token) {
 			tracing::debug!("PulseAudio client disconnected (id={})", client.id);
 			let _ = self.poll.registry().deregister(&mut client.socket);
+		}
+	}
+
+	/// Returns true when the client must be removed after this borrow ends.
+	fn flush_client_state(registry: &mio::Registry, client_token: mio::Token, client: &mut Client) -> bool {
+		if client.outgoing.len() > MAX_OUTGOING_BUFFER {
+			tracing::warn!(
+				"PulseAudio client {} is stuck (outgoing buffer {} B exceeds cap), dropping",
+				client.id,
+				MAX_OUTGOING_BUFFER,
+			);
+			true
+		} else {
+			match client.flush() {
+				FlushResult::Done => {
+					if client.writable_registered {
+						client.writable_registered = false;
+						let _ = registry.reregister(&mut client.socket, client_token, mio::Interest::READABLE);
+					}
+					false
+				},
+				FlushResult::Blocked => {
+					if !client.writable_registered {
+						client.writable_registered = true;
+						let _ = registry.reregister(
+							&mut client.socket,
+							client_token,
+							mio::Interest::READABLE | mio::Interest::WRITABLE,
+						);
+					}
+					false
+				},
+				FlushResult::Dead => true,
+			}
 		}
 	}
 
@@ -928,13 +1019,11 @@ impl PulseServer {
 			let frame = match self.frame_recycle_rx.try_recv() {
 				Ok(mut frame) => {
 					frame.buf.resize(encode_len, 0.0);
-					frame.buf.fill(0.0);
 					frame
 				},
 				Err(crossbeam_channel::TryRecvError::Empty) => {
 					if let Some(mut frame) = self.spare_frame.take() {
 						frame.buf.resize(encode_len, 0.0);
-						frame.buf.fill(0.0);
 						frame
 					} else {
 						// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
@@ -953,13 +1042,13 @@ impl PulseServer {
 			if self.discard_buf.len() != encode_len {
 				self.discard_buf.resize(encode_len, 0.0);
 			}
-			self.discard_buf.fill(0.0);
 			None
 		};
 		let mix_buf: &mut [f32] = match frame.as_mut() {
 			Some(frame) => &mut frame.buf,
 			None => &mut self.discard_buf,
 		};
+		let mut mixed_any = false;
 
 		for client in self.clients.values_mut() {
 			for (id, stream) in client.playback_streams.iter_mut() {
@@ -975,9 +1064,10 @@ impl PulseServer {
 					};
 					// A draining stream plays whatever is left, padded with silence.
 					let draining = !stream.drains.is_empty();
-					let drained = stream
-						.buffer
-						.drain_and_mix(num_frames as usize, mix_buf, volume, draining);
+					let drained =
+						stream
+							.buffer
+							.drain_and_mix(num_frames as usize, mix_buf, volume, draining, !mixed_any);
 
 					if !drained {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
@@ -1000,6 +1090,7 @@ impl PulseServer {
 						stream.prebuf_force();
 						// Fall through to REQUEST phase — do NOT continue.
 					} else {
+						mixed_any = true;
 						stream.underrun = false;
 						// Successful drain: accumulate demand.
 						// Mirrors pa_memblockq::read_index_changed → missing += delta.
@@ -1037,29 +1128,37 @@ impl PulseServer {
 					let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
 					let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf);
 					if req > 0 {
-						write_request_message(&mut client.outgoing, *id, req as u32, client.protocol_version)?;
+						write_request_message(&mut client.outgoing, *id, req as u32);
 					}
 				}
 			}
 		}
 
+		if !mixed_any {
+			mix_buf.fill(0.0);
+		}
+
 		self.record_tick(num_frames as usize)?;
 
-		// Flush pending output only for clients that actually queued replies.
-		// WouldBlock is handled gracefully (buffered + WRITABLE interest); a
-		// stuck client is dropped, never the whole server.
-		let mut tokens = std::mem::take(&mut self.flush_tokens);
-		tokens.clear();
-		tokens.extend(
-			self.clients
-				.iter()
-				.filter(|(_, client)| !client.outgoing.is_empty())
-				.map(|(&token, _)| token),
-		);
-		for &token in &tokens {
-			self.flush_client(token);
+		// Flush pending output directly in one pass, collecting only dead or
+		// over-buffered clients to drop afterwards.
+		let mut dead = std::mem::take(&mut self.flush_tokens);
+		dead.clear();
+		for (&token, client) in self.clients.iter_mut() {
+			if client.outgoing.is_empty() {
+				continue;
+			}
+			if Self::flush_client_state(self.poll.registry(), token, client) {
+				dead.push(token);
+			}
 		}
-		self.flush_tokens = tokens;
+		for &token in &dead {
+			if let Some(mut client) = self.clients.remove(&token) {
+				tracing::debug!("PulseAudio client disconnected (id={})", client.id);
+				let _ = self.poll.registry().deregister(&mut client.socket);
+			}
+		}
+		self.flush_tokens = dead;
 
 		if let Some(mut frame) = frame {
 			// Apply sink-level volume.
@@ -2310,9 +2409,85 @@ mod receive_tests {
 				)
 				.unwrap();
 				let mut actual = BytesMut::new();
-				write_request_message(&mut actual, channel, length, version).unwrap();
+				write_request_message(&mut actual, channel, length);
 				assert_eq!(actual, expected, "version={version} channel={channel} length={length}");
 			}
 		}
+	}
+
+	#[test]
+	fn write_playback_latency_reply_matches_reference() {
+		let local_time = time::UNIX_EPOCH + time::Duration::new(1_700_000_123, 456_789_000);
+		let remote_time = time::UNIX_EPOCH + time::Duration::new(1_700_000_124, 123_456_000);
+		let mut local_tagged = [0u8; 9];
+		local_tagged[0] = b'T';
+		local_tagged[1..5].copy_from_slice(&1_700_000_123u32.to_be_bytes());
+		local_tagged[5..9].copy_from_slice(&456_789u32.to_be_bytes());
+
+		for version in [16u16, 26, 30, pulse::MAX_VERSION] {
+			for playing in [false, true] {
+				let reply = pulse::PlaybackLatency {
+					sink_usec: 10_000,
+					source_usec: 0,
+					playing,
+					local_time,
+					remote_time,
+					write_offset: 123_456,
+					read_offset: 98_765,
+					underrun_for: u64::MAX,
+					playing_for: 777_888,
+				};
+				let mut expected_vec = Vec::new();
+				let len = pulse::encode_reply_message(&mut expected_vec, 42, &reply, version).unwrap();
+				let mut actual = BytesMut::new();
+				write_playback_latency_reply(
+					&mut actual,
+					42,
+					playing,
+					&local_tagged,
+					remote_time,
+					123_456,
+					98_765,
+					777_888,
+				);
+				assert_eq!(
+					actual.as_ref(),
+					&expected_vec[..len],
+					"version={version} playing={playing}"
+				);
+			}
+		}
+
+		// Also verify the incoming GetPlaybackLatency wire format matches our 24-byte matcher.
+		let mut encoded_req = BytesMut::new();
+		pulse::write_command_message(
+			&mut ClientWriter(&mut encoded_req),
+			99,
+			&pulse::Command::GetPlaybackLatency(pulse::LatencyParams {
+				channel: 3,
+				now: local_time,
+			}),
+			pulse::MAX_VERSION,
+		)
+		.unwrap();
+		let payload = &encoded_req[pulse::DESCRIPTOR_SIZE..];
+		assert_eq!(payload.len(), 24);
+		assert_eq!(payload[0], b'L');
+		assert_eq!(u32::from_be_bytes(payload[1..5].try_into().unwrap()), 14);
+		assert_eq!(u32::from_be_bytes(payload[6..10].try_into().unwrap()), 99);
+		assert_eq!(u32::from_be_bytes(payload[11..15].try_into().unwrap()), 3);
+		assert_eq!(&payload[15..24], &local_tagged);
+		let mut outgoing = BytesMut::new();
+		assert!(try_handle_get_playback_latency(&BTreeMap::new(), &mut outgoing, payload).unwrap());
+		let (seq, response) = pulse::read_command_message(&mut Cursor::new(&outgoing), pulse::MAX_VERSION).unwrap();
+		assert_eq!(seq, 99);
+		assert!(matches!(response, pulse::Command::Error(pulse::PulseError::NoEntity)));
+
+		// A noncanonical timeval must use the normal parser, which normalizes it.
+		let mut noncanonical = payload.to_vec();
+		noncanonical[20..24].copy_from_slice(&1_000_001u32.to_be_bytes());
+		outgoing.clear();
+		assert!(!try_handle_get_playback_latency(&BTreeMap::new(), &mut outgoing, &noncanonical).unwrap());
+		assert!(outgoing.is_empty());
 	}
 }
