@@ -127,10 +127,10 @@ pub(crate) struct Management {
 	/// disconnected (the configured stream timeout).
 	client_patience: Duration,
 	session: watch::Sender<SessionSnapshot>,
-	stats: watch::Sender<Option<StreamStats>>,
+	stats: watch::Sender<Option<Arc<StreamStats>>>,
 	/// Recent statistics windows, oldest first. Kept after the stream ends,
 	/// so a bundle collected afterwards still shows it.
-	stats_history: Mutex<VecDeque<StreamStats>>,
+	stats_history: Mutex<VecDeque<Arc<StreamStats>>>,
 	/// Shuts the server down for an operator restart.
 	shutdown: ShutdownManager<ShutdownReason>,
 	/// Asks the server's tray launcher to show a tray hidden from its menu.
@@ -373,7 +373,7 @@ impl Management {
 			generated_at_ms: unix_millis(SystemTime::now()),
 			server: self.server(),
 			session: self.session.borrow().clone(),
-			stats: self.stats.borrow().clone(),
+			stats: self.stats.borrow().as_deref().cloned(),
 			events: self.events(),
 			host,
 		}
@@ -396,7 +396,13 @@ impl Management {
 	async fn support_bundle(&self) -> Vec<u8> {
 		let sources = support::BundleSources {
 			report: Some(self.diagnostic_report().await),
-			stats_history: self.stats_history.lock().unwrap().iter().cloned().collect(),
+			stats_history: self
+				.stats_history
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|s| (**s).clone())
+				.collect(),
 			health: None,
 			config_path: PathBuf::from(self.server().config_path),
 			state_path: Some(self.clients.persistent_state().path().to_path_buf()),
@@ -413,12 +419,12 @@ impl Management {
 		}
 	}
 
-	fn record_stats(&self, stats: &StreamStats) {
+	fn record_stats(&self, stats: &Arc<StreamStats>) {
 		let mut history = self.stats_history.lock().unwrap();
 		if history.len() == STATS_HISTORY {
 			history.pop_front();
 		}
-		history.push_back(stats.clone());
+		history.push_back(Arc::clone(stats));
 	}
 }
 
@@ -663,7 +669,7 @@ async fn follow_stats(management: &Management) {
 					management.record_stats(stats);
 					management.history.observe_stats(stats);
 					if management.hub.is_observed() {
-						management.hub.publish(EventKind::Stats, json(stats));
+						management.hub.publish(EventKind::Stats, json(stats.as_ref()));
 					}
 				},
 			);

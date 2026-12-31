@@ -127,7 +127,7 @@ pub(crate) struct Write {
 
 #[derive(Default)]
 struct StageTotal {
-	label: String,
+	label: std::borrow::Cow<'static, str>,
 	weighted_us: f64,
 	frames: u64,
 	p95_max_us: f64,
@@ -145,7 +145,7 @@ struct Accumulator {
 	stale: u64,
 	failed: u64,
 	discarded: u64,
-	stages: BTreeMap<String, StageTotal>,
+	stages: BTreeMap<std::borrow::Cow<'static, str>, StageTotal>,
 	gpu_busy: (f64, u32),
 	encoder_busy: (f64, u32),
 	temperature_max: Option<f64>,
@@ -312,8 +312,8 @@ impl Accumulator {
 				.iter()
 				.filter(|(_, total)| total.frames > 0)
 				.map(|(id, total)| StageSummary {
-					id: id.clone(),
-					label: total.label.clone(),
+					id: id.to_string(),
+					label: total.label.to_string(),
 					avg_us: total.weighted_us / total.frames as f64,
 					p95_max_us: total.p95_max_us,
 				})

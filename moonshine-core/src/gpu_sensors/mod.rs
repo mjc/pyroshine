@@ -21,6 +21,7 @@ mod fdinfo;
 mod nvml;
 mod sysfs;
 
+use std::borrow::Cow;
 use std::io::Read as _;
 use std::mem::MaybeUninit;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -172,14 +173,14 @@ impl GpuSampler {
 		let now = Instant::now();
 		let elapsed = self.last.map(|last| now.saturating_duration_since(last));
 		self.last = Some(now);
-		let driver = self.device.driver.clone().unwrap_or_else(|| "unknown".into());
+		let driver = intern_driver(self.device.driver.as_deref().unwrap_or("unknown"));
 		match &mut self.backend {
 			Backend::Sysfs(sensors) => {
 				let readings = sensors.read(now);
 				let processes = self.clients.sample(groups, elapsed);
 				GpuStats {
 					driver,
-					source: "sysfs".into(),
+					source: Cow::Borrowed("sysfs"),
 					busy_percent: readings.busy_percent,
 					encoder_busy_percent: readings.encoder_busy_percent,
 					core_clock_mhz: readings.core_clock_mhz,
@@ -202,6 +203,53 @@ impl GpuSampler {
 	}
 }
 
+pub(super) fn intern_driver(driver: &str) -> Cow<'static, str> {
+	match driver {
+		"amdgpu" => Cow::Borrowed("amdgpu"),
+		"i915" => Cow::Borrowed("i915"),
+		"xe" => Cow::Borrowed("xe"),
+		"nvidia" => Cow::Borrowed("nvidia"),
+		"nouveau" => Cow::Borrowed("nouveau"),
+		"unknown" => Cow::Borrowed("unknown"),
+		other => Cow::Owned(other.to_string()),
+	}
+}
+
+pub(super) fn intern_engine(engine: &str) -> Cow<'static, str> {
+	match engine {
+		"gfx" => Cow::Borrowed("gfx"),
+		"compute" => Cow::Borrowed("compute"),
+		"compute_0" => Cow::Borrowed("compute_0"),
+		"compute_1" => Cow::Borrowed("compute_1"),
+		"compute_2" => Cow::Borrowed("compute_2"),
+		"compute_3" => Cow::Borrowed("compute_3"),
+		"dma" => Cow::Borrowed("dma"),
+		"dma_0" => Cow::Borrowed("dma_0"),
+		"sdma" => Cow::Borrowed("sdma"),
+		"sdma0" => Cow::Borrowed("sdma0"),
+		"sdma1" => Cow::Borrowed("sdma1"),
+		"dec" => Cow::Borrowed("dec"),
+		"dec_1" => Cow::Borrowed("dec_1"),
+		"enc" => Cow::Borrowed("enc"),
+		"enc_1" => Cow::Borrowed("enc_1"),
+		"enc_2" => Cow::Borrowed("enc_2"),
+		"jpeg" => Cow::Borrowed("jpeg"),
+		"jpeg_0" => Cow::Borrowed("jpeg_0"),
+		"vpe" => Cow::Borrowed("vpe"),
+		"render" => Cow::Borrowed("render"),
+		"copy" => Cow::Borrowed("copy"),
+		"video" => Cow::Borrowed("video"),
+		"video-enhance" => Cow::Borrowed("video-enhance"),
+		"rcs" => Cow::Borrowed("rcs"),
+		"bcs" => Cow::Borrowed("bcs"),
+		"vcs" => Cow::Borrowed("vcs"),
+		"vecs" => Cow::Borrowed("vecs"),
+		"ccs" => Cow::Borrowed("ccs"),
+		"sm" => Cow::Borrowed("sm"),
+		other => Cow::Owned(other.to_string()),
+	}
+}
+
 /// Engine class of a driver's engine name: amdgpu (`gfx`, `compute`, `dma`,
 /// `dec`, `enc`, `enc_1`, `jpeg`, `vpe`), i915 (`render`, `copy`, `video`,
 /// `video-enhance`, `compute`), xe (`rcs`, `bcs`, `vcs`, `vecs`, `ccs`) and
@@ -219,22 +267,26 @@ pub(crate) fn engine_class(engine: &str) -> &'static str {
 }
 
 /// Busy shares per engine, busiest first, dropping idle engines.
-fn engines(mut shares: Vec<(String, f64)>) -> Vec<GpuEngineStats> {
+fn engines(mut shares: Vec<(Cow<'static, str>, f64)>) -> Vec<GpuEngineStats> {
 	shares.retain(|(_, busy)| *busy >= 0.05);
 	shares.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 	shares
 		.into_iter()
 		.map(|(engine, busy_percent)| GpuEngineStats {
-			class: engine_class(&engine).into(),
+			class: Cow::Borrowed(engine_class(&engine)),
 			engine,
 			busy_percent: (busy_percent * 10.0).round() / 10.0,
 		})
 		.collect()
 }
 
-fn process_stats(group: &ProcessGroup, shares: Vec<(String, f64)>, vram_bytes: Option<u64>) -> GpuProcessStats {
+fn process_stats(
+	group: &ProcessGroup,
+	shares: Vec<(Cow<'static, str>, f64)>,
+	vram_bytes: Option<u64>,
+) -> GpuProcessStats {
 	GpuProcessStats {
-		role: group.role.into(),
+		role: Cow::Borrowed(group.role),
 		label: group.label.clone(),
 		engines: engines(shares),
 		vram_bytes,
@@ -391,7 +443,7 @@ mod tests {
 		]);
 		let names: Vec<_> = stats
 			.iter()
-			.map(|stats| (stats.engine.as_str(), stats.busy_percent))
+			.map(|stats| (stats.engine.as_ref(), stats.busy_percent))
 			.collect();
 		assert_eq!(names, [("enc", 63.3), ("compute", 42.0), ("gfx", 42.0)]);
 	}

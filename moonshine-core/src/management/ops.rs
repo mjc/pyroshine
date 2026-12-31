@@ -53,7 +53,7 @@ impl Management {
 	}
 
 	pub(crate) fn op_stats(&self) -> Option<StreamStats> {
-		self.stats.borrow().clone()
+		self.stats.borrow().as_deref().cloned()
 	}
 
 	pub(crate) fn op_events(&self) -> Vec<ServerEvent> {
