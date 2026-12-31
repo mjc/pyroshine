@@ -279,7 +279,10 @@ desktop and virtual-monitor capture differ, and what a new backend must add.
 ## Compositor and presentation
 
 `session/compositor/` embeds a headless Smithay compositor on its own calloop
-thread. It owns:
+thread. Pyroshine, Smithay and reis use the same pinned Calloop fork so their
+event-source types remain compatible. The Smithay and reis forks retain the
+previously pinned upstream sources and change their Calloop dependency pins.
+The Calloop fork reuses the event buffer between dispatches. The compositor owns:
 
 - the Wayland display, XWayland, and the virtual output (mode, refresh rate,
   scale, HDR state);
