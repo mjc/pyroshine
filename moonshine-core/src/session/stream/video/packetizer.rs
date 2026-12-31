@@ -655,21 +655,91 @@ impl<'a> ShardPayloadWriter<'a> {
 		self.write_slice_spanning(src);
 	}
 
+	/// Inline 4x-unrolled AVX2 payload copy for shard-sized chunks (`>= 128 B`).
+	/// On Zen 4, glibc's `__memmove_avx512_unaligned_erms` runs ~2.4x slower on
+	/// ~1.3 KiB shard slices into warm `ShardBuf` storage (and ~1.5x slower cold).
+	///
+	/// # Safety
+	/// `src..src+len` and `dst..dst+len` must be valid, non-overlapping, and `len >= 128`.
+	#[cfg(target_arch = "x86_64")]
+	#[target_feature(enable = "avx2")]
+	unsafe fn copy_payload_avx2(src: *const u8, dst: *mut u8, len: usize) {
+		use std::arch::x86_64::*;
+
+		// SAFETY: caller guarantees valid non-overlapping ranges and `len >= 128`.
+		unsafe {
+			let mut o = 0usize;
+			while o + 128 <= len {
+				let a = _mm256_loadu_si256(src.add(o).cast::<__m256i>());
+				let b = _mm256_loadu_si256(src.add(o + 32).cast::<__m256i>());
+				let c = _mm256_loadu_si256(src.add(o + 64).cast::<__m256i>());
+				let d = _mm256_loadu_si256(src.add(o + 96).cast::<__m256i>());
+				_mm256_storeu_si256(dst.add(o).cast::<__m256i>(), a);
+				_mm256_storeu_si256(dst.add(o + 32).cast::<__m256i>(), b);
+				_mm256_storeu_si256(dst.add(o + 64).cast::<__m256i>(), c);
+				_mm256_storeu_si256(dst.add(o + 96).cast::<__m256i>(), d);
+				o += 128;
+			}
+			while o + 32 <= len {
+				let a = _mm256_loadu_si256(src.add(o).cast::<__m256i>());
+				_mm256_storeu_si256(dst.add(o).cast::<__m256i>(), a);
+				o += 32;
+			}
+			if o < len {
+				let tail = len - 32;
+				let a = _mm256_loadu_si256(src.add(tail).cast::<__m256i>());
+				_mm256_storeu_si256(dst.add(tail).cast::<__m256i>(), a);
+			}
+		}
+	}
+
 	/// Multi-shard / shard-boundary path kept out-of-line (at full `-O3`, not
 	/// `#[cold]`) so `write_slice` stays tiny and inlines into the block loop.
 	#[inline(never)]
 	fn write_slice_spanning(&mut self, mut src: &[u8]) {
+		#[cfg(target_arch = "x86_64")]
+		let use_avx2 = is_x86_feature_detected!("avx2");
 		let avail = self.end - self.pos;
 		if avail > 0 {
 			// SAFETY: `self.pos + avail == self.end <= self.storage.len()` and
 			// `src.len() > avail`, disjoint from `self.storage`.
 			unsafe {
+				#[cfg(target_arch = "x86_64")]
+				if use_avx2 && avail >= 128 {
+					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+				} else {
+					Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+				}
+				#[cfg(not(target_arch = "x86_64"))]
 				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
 			}
 			self.pos = self.end;
 			src = &src[avail..];
 		}
 		let payload_size = self.payload_size;
+		#[cfg(target_arch = "x86_64")]
+		if use_avx2 && payload_size >= 128 {
+			while src.len() >= payload_size {
+				self.advance_and_init_shard();
+				// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()` and `payload_size >= 128`.
+				unsafe {
+					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
+				}
+				self.pos = self.end;
+				src = &src[payload_size..];
+			}
+		} else {
+			while src.len() >= payload_size {
+				self.advance_and_init_shard();
+				// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()`.
+				unsafe {
+					std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
+				}
+				self.pos = self.end;
+				src = &src[payload_size..];
+			}
+		}
+		#[cfg(not(target_arch = "x86_64"))]
 		while src.len() >= payload_size {
 			self.advance_and_init_shard();
 			// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()`.
@@ -684,6 +754,13 @@ impl<'a> ShardPayloadWriter<'a> {
 			let len = src.len();
 			// SAFETY: `len < payload_size`, so `self.pos + len < self.end <= self.storage.len()`.
 			unsafe {
+				#[cfg(target_arch = "x86_64")]
+				if use_avx2 && len >= 128 {
+					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+				} else {
+					Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+				}
+				#[cfg(not(target_arch = "x86_64"))]
 				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
 			}
 			self.pos += len;
