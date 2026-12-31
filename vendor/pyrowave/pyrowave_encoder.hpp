@@ -32,7 +32,7 @@ public:
 			const Vulkan::Buffer *buffer;
 			uint64_t offset;
 			uint64_t size;
-		} meta, bitstream;
+		} meta, bitstream, record_info;
 		size_t target_size;
 	};
 

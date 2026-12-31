@@ -937,6 +937,8 @@ struct pyrowave_encoder_opaque
 		BufferHandle queued_meta_gpu;
 		BufferHandle queued_bitstream;
 		BufferHandle queued_bitstream_gpu;
+		BufferHandle queued_record_info;
+		BufferHandle queued_record_info_gpu;
 		ImageHandle upload_images[3];
 		Semaphore upload_semaphore;
 		// Metadata as of this context's encode; packetize may run a frame later.
@@ -1122,11 +1124,30 @@ pyrowave_encoder_prepare_encode_buffers(pyrowave_encoder encoder,
 	if (!context.queued_bitstream_gpu)
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
+	size_t bitstream_words = context.queued_bitstream_gpu->get_create_info().size / sizeof(uint32_t);
+	size_t record_bitmask_words = (bitstream_words + 31u) / 32u;
+	bufinfo.size = (4u + record_bitmask_words) * sizeof(uint32_t);
+	bufinfo.domain = BufferDomain::CachedHost;
+	if (!context.queued_record_info || context.queued_record_info->get_create_info().size < bufinfo.size)
+		context.queued_record_info = device->create_buffer(bufinfo);
+
+	if (!context.queued_record_info)
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+
+	bufinfo.domain = BufferDomain::Device;
+	if (!context.queued_record_info_gpu || context.queued_record_info_gpu->get_create_info().size < bufinfo.size)
+		context.queued_record_info_gpu = device->create_buffer(bufinfo);
+
+	if (!context.queued_record_info_gpu)
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+
 	bitstream_buffers = {};
 	bitstream_buffers.meta.buffer = context.queued_meta_gpu.get();
 	bitstream_buffers.meta.size = context.queued_meta_gpu->get_create_info().size;
 	bitstream_buffers.bitstream.buffer = context.queued_bitstream_gpu.get();
 	bitstream_buffers.bitstream.size = context.queued_bitstream_gpu->get_create_info().size;
+	bitstream_buffers.record_info.buffer = context.queued_record_info_gpu.get();
+	bitstream_buffers.record_info.size = context.queued_record_info_gpu->get_create_info().size;
 	bitstream_buffers.target_size = target_bitstream_size;
 	return PYROWAVE_SUCCESS;
 }
@@ -1193,6 +1214,7 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	auto start_readback = cmd->write_timestamp(VK_PIPELINE_STAGE_2_COPY_BIT);
 	cmd->copy_buffer(*context.queued_meta, *context.queued_meta_gpu);
 	cmd->copy_buffer(*context.queued_bitstream, *context.queued_bitstream_gpu);
+	cmd->copy_buffer(*context.queued_record_info, *context.queued_record_info_gpu);
 
 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 				 VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -1966,6 +1988,49 @@ pyrowave_encoder_get_mapped_raw_bitstream(
 	*mapped_metadata = encoder->device->map_host_buffer(*context.queued_meta, MEMORY_ACCESS_READ_BIT);
 	*mapped_bitstream_size = context.queued_bitstream->get_create_info().size;
 	*mapped_metadata_size = context.queued_meta->get_create_info().size;
+
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result
+pyrowave_encoder_get_mapped_record_frame(
+		pyrowave_encoder encoder,
+		const void **mapped_bitstream,
+		size_t *mapped_bitstream_size,
+		uint32_t *coarse_words,
+		uint32_t *total_words,
+		uint32_t *non_zero_blocks,
+		const uint32_t **record_start_bits,
+		size_t *record_start_words)
+{
+	Util::set_thread_logging_interface(&null_logger);
+	if (!encoder || !mapped_bitstream || !mapped_bitstream_size ||
+	    !coarse_words || !total_words || !non_zero_blocks ||
+	    !record_start_bits || !record_start_words)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	auto &context = encoder->contexts[encoder->context];
+
+	if (!wait_fence_checked(context.queued_fence))
+		return PYROWAVE_ERROR_GENERIC;
+
+	if (!context.queued_bitstream || !context.queued_record_info)
+		return PYROWAVE_ERROR_GENERIC;
+
+	const void *bitstream = encoder->device->map_host_buffer(*context.queued_bitstream, MEMORY_ACCESS_READ_BIT);
+	const void *info_raw = encoder->device->map_host_buffer(*context.queued_record_info, MEMORY_ACCESS_READ_BIT);
+	size_t info_size = context.queued_record_info->get_create_info().size;
+	if (!bitstream || !info_raw || info_size < 4 * sizeof(uint32_t))
+		return PYROWAVE_ERROR_GENERIC;
+
+	const auto *info = static_cast<const uint32_t *>(info_raw);
+	*mapped_bitstream = bitstream;
+	*mapped_bitstream_size = context.queued_bitstream->get_create_info().size;
+	*coarse_words = info[0];
+	*total_words = info[1];
+	*non_zero_blocks = info[2];
+	*record_start_bits = info + 4;
+	*record_start_words = (info_size / sizeof(uint32_t)) - 4;
 
 	return PYROWAVE_SUCCESS;
 }

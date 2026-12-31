@@ -89,11 +89,15 @@ struct PackingBandInfo
 
 struct BlockPackingPushData
 {
-	uint32_t num_bands;
-	uint32_t total_wgs;
+	uint32_t band_offset;
+	uint32_t band_end;
+	uint32_t wg_offset;
+	uint32_t wg_end;
 	uint32_t dispatch_x;
 	uint32_t sequence_count;
 	uint32_t block_count_8x8;
+	uint32_t record_bitmask_words;
+	uint32_t is_detail;
 };
 
 struct AnalyzeRateControlPushData
@@ -117,9 +121,11 @@ struct RDOperation
 struct Encoder::Impl final : public WaveletBuffers
 {
 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
-	BufferHandle analyze_band_ubo, packing_band_ubo;
+	BufferHandle analyze_band_ubo, packing_band_ubo, dummy_record_info;
 	uint32_t num_dispatch_bands = 0;
+	uint32_t num_coarse_bands = 0;
 	uint32_t total_analyze_wgs = 0;
+	uint32_t coarse_packing_wgs = 0;
 	uint32_t total_packing_wgs = 0;
 	PackingBandInfo packing_bands_template[MaxDispatchBands] = {};
 
@@ -160,7 +166,7 @@ struct Encoder::Impl final : public WaveletBuffers
 	uint32_t sequence_count = 0;
 	uint32_t rdo_epoch = 0;
 	bool bucket_buffer_cleared = false;
-	void clear_encode_buffers(CommandBuffer &cmd);
+	void clear_encode_buffers(CommandBuffer &cmd, const BitstreamBuffers &buffers);
 };
 
 float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
@@ -268,10 +274,45 @@ void Encoder::Impl::init_block_meta()
 
 	AnalyzeBandInfo analyze_bands[MaxDispatchBands] = {};
 	num_dispatch_bands = 0;
+	num_coarse_bands = 0;
 	total_analyze_wgs = 0;
+	coarse_packing_wgs = 0;
 	total_packing_wgs = 0;
 
+	uint32_t analyze_band_count = 0;
 	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		auto level_width = wavelet_img_high_res->get_width(level);
+		auto level_height = wavelet_img_high_res->get_height(level);
+		uint32_t res_32x = (level_width + 31) / 32;
+		uint32_t res_32y = (level_height + 31) / 32;
+		uint32_t res_8x = (level_width + 7) / 8;
+		uint32_t res_8y = (level_height + 7) / 8;
+
+		for (int component = 0; component < NumComponents; component++)
+		{
+			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+			{
+				assert(analyze_band_count < MaxDispatchBands);
+				auto &meta = block_meta[component][level][band];
+				total_analyze_wgs += res_32x * res_32y;
+				analyze_bands[analyze_band_count].wg_and_res8 = uvec4(total_analyze_wgs, res_32x, res_8x, res_8y);
+				analyze_bands[analyze_band_count].offsets = ivec4(
+					meta.block_offset_8x8, meta.block_stride_8x8,
+					meta.block_offset_32x32, meta.block_stride_32x32);
+				analyze_band_count++;
+			}
+		}
+	}
+
+	// Order packing bands coarse-first (level == DecompositionLevels - 1, matching
+	// WaveletBuffers::init_block_meta block indices [0, coarse)) followed by detail
+	// bands coarsest-to-finest so RecordFramed consumers can stream sequentially
+	// without per-block reordering or header walks.
+	for (int level = DecompositionLevels - 1; level >= 0; level--)
 	{
 		auto level_width = wavelet_img_high_res->get_width(level);
 		auto level_height = wavelet_img_high_res->get_height(level);
@@ -291,12 +332,6 @@ void Encoder::Impl::init_block_meta()
 			{
 				assert(num_dispatch_bands < MaxDispatchBands);
 				auto &meta = block_meta[component][level][band];
-				total_analyze_wgs += res_32x * res_32y;
-				analyze_bands[num_dispatch_bands].wg_and_res8 = uvec4(total_analyze_wgs, res_32x, res_8x, res_8y);
-				analyze_bands[num_dispatch_bands].offsets = ivec4(
-					meta.block_offset_8x8, meta.block_stride_8x8,
-					meta.block_offset_32x32, meta.block_stride_32x32);
-
 				total_packing_wgs += pack_wg_x * pack_wg_y;
 				float quant_res = get_quant_resolution(level, component, band);
 				packing_bands_template[num_dispatch_bands].wg_and_res32 = uvec4(total_packing_wgs, pack_wg_x, res_32x, res_32y);
@@ -308,7 +343,14 @@ void Encoder::Impl::init_block_meta()
 				num_dispatch_bands++;
 			}
 		}
+
+		if (level == DecompositionLevels - 1)
+		{
+			num_coarse_bands = num_dispatch_bands;
+			coarse_packing_wgs = total_packing_wgs;
+		}
 	}
+	assert(analyze_band_count == num_dispatch_bands);
 
 	BufferCreateInfo ubo_info = {};
 	ubo_info.domain = BufferDomain::Device;
@@ -320,6 +362,13 @@ void Encoder::Impl::init_block_meta()
 	ubo_info.size = sizeof(packing_bands_template);
 	packing_band_ubo = device->create_buffer(ubo_info, packing_bands_template);
 	device->set_name(*packing_band_ubo, "packing-band-ubo");
+
+	BufferCreateInfo dummy_info = {};
+	dummy_info.domain = BufferDomain::Device;
+	dummy_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	dummy_info.size = 4 * sizeof(uint32_t);
+	dummy_record_info = device->create_buffer(dummy_info);
+	device->set_name(*dummy_record_info, "dummy-record-info");
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -359,16 +408,58 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
 		}
 	}
 
-	uint32_t dispatch_x = std::min(total_packing_wgs, MaxDispatchX);
-	uint32_t dispatch_y = (total_packing_wgs + dispatch_x - 1u) / dispatch_x;
-	BlockPackingPushData packing_push = {};
-	packing_push.num_bands = num_dispatch_bands;
-	packing_push.total_wgs = total_packing_wgs;
-	packing_push.dispatch_x = dispatch_x;
-	packing_push.sequence_count = sequence_count;
-	packing_push.block_count_8x8 = uint32_t(block_count_8x8);
-	cmd.push_constants(&packing_push, 0, sizeof(packing_push));
-	cmd.dispatch(dispatch_x, dispatch_y, 1);
+	uint32_t record_bitmask_words = 0u;
+	if (buffers.record_info.buffer && buffers.record_info.size >= 4 * sizeof(uint32_t))
+	{
+		cmd.set_storage_buffer(0, 7, *buffers.record_info.buffer,
+		                       buffers.record_info.offset, buffers.record_info.size);
+		record_bitmask_words = uint32_t((buffers.record_info.size - 4 * sizeof(uint32_t)) / sizeof(uint32_t));
+	}
+	else
+	{
+		cmd.set_storage_buffer(0, 7, *dummy_record_info);
+	}
+
+	if (coarse_packing_wgs != 0u && num_coarse_bands != 0u)
+	{
+		uint32_t dispatch_x = std::min(coarse_packing_wgs, MaxDispatchX);
+		uint32_t dispatch_y = (coarse_packing_wgs + dispatch_x - 1u) / dispatch_x;
+		BlockPackingPushData packing_push = {};
+		packing_push.band_offset = 0u;
+		packing_push.band_end = num_coarse_bands;
+		packing_push.wg_offset = 0u;
+		packing_push.wg_end = coarse_packing_wgs;
+		packing_push.dispatch_x = dispatch_x;
+		packing_push.sequence_count = sequence_count;
+		packing_push.block_count_8x8 = uint32_t(block_count_8x8);
+		packing_push.record_bitmask_words = record_bitmask_words;
+		packing_push.is_detail = 0u;
+		cmd.push_constants(&packing_push, 0, sizeof(packing_push));
+		cmd.dispatch(dispatch_x, dispatch_y, 1);
+
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+
+	uint32_t detail_wgs = total_packing_wgs - coarse_packing_wgs;
+	if (detail_wgs != 0u && num_dispatch_bands > num_coarse_bands)
+	{
+		uint32_t dispatch_x = std::min(detail_wgs, MaxDispatchX);
+		uint32_t dispatch_y = (detail_wgs + dispatch_x - 1u) / dispatch_x;
+		BlockPackingPushData packing_push = {};
+		packing_push.band_offset = num_coarse_bands;
+		packing_push.band_end = num_dispatch_bands;
+		packing_push.wg_offset = coarse_packing_wgs;
+		packing_push.wg_end = total_packing_wgs;
+		packing_push.dispatch_x = dispatch_x;
+		packing_push.sequence_count = sequence_count;
+		packing_push.block_count_8x8 = uint32_t(block_count_8x8);
+		packing_push.record_bitmask_words = record_bitmask_words;
+		packing_push.is_detail = 1u;
+		cmd.push_constants(&packing_push, 0, sizeof(packing_push));
+		cmd.dispatch(dispatch_x, dispatch_y, 1);
+	}
 
 	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1687,7 +1778,7 @@ bool Encoder::Impl::encode_quant_and_coding(
 	return true;
 }
 
-void Encoder::Impl::clear_encode_buffers(CommandBuffer &cmd)
+void Encoder::Impl::clear_encode_buffers(CommandBuffer &cmd, const BitstreamBuffers &buffers)
 {
 	rdo_epoch = (rdo_epoch + 1u) & 0x00ffffffu;
 	if (rdo_epoch == 0u)
@@ -1708,12 +1799,14 @@ void Encoder::Impl::clear_encode_buffers(CommandBuffer &cmd)
 		                RDOBucketOffset + NumRDOBuckets * BlockSpaceSubdivision * sizeof(uint32_t));
 	}
 	cmd.fill_buffer(*quant_buffer, 0);
+	if (buffers.record_info.buffer && buffers.record_info.size >= 4 * sizeof(uint32_t))
+		cmd.fill_buffer(*buffers.record_info.buffer, 0, buffers.record_info.offset, buffers.record_info.size);
 }
 
 bool Encoder::Impl::encode_pre_transformed(
 		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
 {
-	clear_encode_buffers(cmd);
+	clear_encode_buffers(cmd, buffers);
 
 	// Don't need to read the payload offset counter until quantizer.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1738,7 +1831,7 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
-	clear_encode_buffers(cmd);
+	clear_encode_buffers(cmd, buffers);
 
 	// Fused DWT+Quant atomically allocates from payload_data.counter.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1799,7 +1892,7 @@ bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const Bi
 		}
 	}
 
-	clear_encode_buffers(cmd);
+	clear_encode_buffers(cmd, buffers);
 
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

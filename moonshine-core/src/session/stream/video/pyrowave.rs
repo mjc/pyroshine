@@ -59,7 +59,7 @@ pub(crate) fn quality_reference_frame_bytes(
 	}
 	usize::try_from(bytes).unwrap_or(usize::MAX) & !3
 }
-const API_VERSION: (u32, u32, u32) = (1, 1, 0);
+const API_VERSION: (u32, u32, u32) = (1, 2, 0);
 
 type ResultCode = i32;
 const SUCCESS: ResultCode = 0;
@@ -126,12 +126,87 @@ pub(crate) struct MappedPyroWaveFrame<'a> {
 	/// Byte length of the contiguous block prefix `bitstream[..len]` when the GPU
 	/// packer laid out every non-zero block back-to-back from offset 0 with no gaps.
 	contiguous_bytes: Option<usize>,
+	/// Byte length of the coarse prefix (`block_index < coarse`) at offset 0 of
+	/// `bitstream` when produced by the coarse-first two-pass packer.
+	coarse_bytes: Option<usize>,
+	/// 1 bit per `u32` word of `bitstream` where a block record begins.
+	record_start_bits: Option<&'a [u32]>,
 	pub(crate) import: Duration,
 	pub(crate) submit: Duration,
 	pub(crate) encode_wait: Duration,
 }
 
 impl<'a> MappedPyroWaveFrame<'a> {
+	/// Build a mapped frame from PyroWave's coarse-first two-pass GPU packer
+	/// (`pyrowave_encoder_get_mapped_record_frame`): all coarse blocks sit
+	/// contiguously in `bitstream[..coarse_words * 4]`, all detail blocks in
+	/// `bitstream[coarse_words * 4..total_words * 4]`, and `record_start_bits`
+	/// marks every `u32` word where a block record starts. No `meta` scan needed.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn from_gpu_record_frame(
+		width: u32,
+		height: u32,
+		chroma: ChromaFormat,
+		hdr: bool,
+		narrow_range: bool,
+		bitstream: &'a [u8],
+		coarse_words: u32,
+		total_words: u32,
+		non_zero_blocks: u32,
+		record_start_bits: &'a [u32],
+		import: Duration,
+		submit: Duration,
+		encode_wait: Duration,
+	) -> Result<Self, &'static str> {
+		let max_bitstream_words = bitstream.len() / 4;
+		let coarse_words = coarse_words as usize;
+		let total_words = total_words as usize;
+		if coarse_words > total_words || total_words > max_bitstream_words {
+			return Err("PyroWave mapped record frame bounds exceed bitstream buffer");
+		}
+		if record_start_bits.len() < total_words.div_ceil(32) {
+			return Err("PyroWave mapped record-start bitmask is truncated");
+		}
+		let payload_bytes = total_words.checked_mul(4).ok_or("PyroWave total frame size overflow")?;
+		let coarse_bytes = coarse_words
+			.checked_mul(4)
+			.ok_or("PyroWave coarse frame size overflow")?;
+		let total_bytes = payload_bytes
+			.checked_add(8)
+			.ok_or("PyroWave total frame size overflow")?;
+		if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
+			return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
+		}
+		let sequence = if total_words > 0 {
+			let seq_word = bitstream
+				.get(0..4)
+				.ok_or("PyroWave block 0 header lies outside mapped bitstream")?;
+			(u32::from_le_bytes(seq_word.try_into().unwrap()) >> 28) & 0x7
+		} else {
+			0
+		};
+		let header = build_sequence_header(
+			width,
+			height,
+			sequence,
+			non_zero_blocks as usize,
+			chroma,
+			hdr,
+			narrow_range,
+		)?;
+		Ok(Self {
+			header,
+			meta: &[],
+			bitstream,
+			total_bytes,
+			contiguous_bytes: Some(payload_bytes),
+			coarse_bytes: Some(coarse_bytes),
+			record_start_bits: Some(record_start_bits),
+			import,
+			submit,
+			encode_wait,
+		})
+	}
 	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_raw(
@@ -165,6 +240,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 	/// whose `atomicAdd` allocator assigns strictly disjoint word ranges starting
 	/// at offset 0. When `max_end_words == total_words`, `bitstream[..total_words * 4]`
 	/// is a gap-free, overlap-free sequence of all non-zero blocks.
+	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_gpu_raw(
 		width: u32,
@@ -193,6 +269,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		)
 	}
 
+	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	fn from_raw_inner(
 		width: u32,
@@ -243,6 +320,8 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			bitstream,
 			total_bytes,
 			contiguous_bytes,
+			coarse_bytes: None,
+			record_start_bits: None,
 			import,
 			submit,
 			encode_wait,
@@ -271,6 +350,17 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		self.contiguous_bytes.map(|len| &self.bitstream[..len])
 	}
 
+	/// Byte length of the coarse prefix at offset 0 of `bitstream` when produced
+	/// by the coarse-first two-pass GPU packer.
+	pub(crate) fn coarse_bytes(&self) -> Option<usize> {
+		self.coarse_bytes
+	}
+
+	/// 1 bit per `u32` word of `bitstream` where a block record begins.
+	pub(crate) fn record_start_bits(&self) -> Option<&'a [u32]> {
+		self.record_start_bits
+	}
+
 	pub(crate) fn blocks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
 		self.meta.iter().filter(|pkt| pkt.num_words != 0).map(|pkt| {
 			let start = pkt.offset_u32 as usize * 4;
@@ -283,8 +373,12 @@ impl<'a> MappedPyroWaveFrame<'a> {
 	pub(crate) fn to_vec(&self) -> Vec<u8> {
 		let mut out = Vec::with_capacity(self.total_bytes);
 		out.extend_from_slice(&self.header);
-		for block in self.blocks() {
-			out.extend_from_slice(block);
+		if !self.meta.is_empty() {
+			for block in self.blocks() {
+				out.extend_from_slice(block);
+			}
+		} else if let Some(contiguous) = self.contiguous_payload() {
+			out.extend_from_slice(contiguous);
 		}
 		out
 	}
@@ -293,6 +387,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 /// Branchless reduction over PyroWave's mapped `RawBitstreamPacket` table:
 /// returns `(total_words, non_zero_blocks, max_end_words, has_too_short)`
 /// where `has_too_short` is true iff any block has `num_words == 1`.
+#[cfg(test)]
 fn scan_meta_packets(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
 	#[cfg(target_arch = "x86_64")]
 	if meta.len() >= 4 && is_x86_feature_detected!("avx2") {
@@ -302,6 +397,7 @@ fn scan_meta_packets(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
 	scan_meta_packets_scalar(meta)
 }
 
+#[cfg(test)]
 fn scan_meta_packets_scalar(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
 	let mut total_words: u64 = 0;
 	let mut non_zero_blocks: usize = 0;
@@ -320,7 +416,7 @@ fn scan_meta_packets_scalar(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bo
 	(total_words, non_zero_blocks, max_end_words, has_too_short)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn scan_meta_packets_avx2(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
 	use std::arch::x86_64::*;
@@ -611,8 +707,16 @@ type EncodeScaledLayers = unsafe extern "C" fn(
 	u32,
 	*const RateControl,
 ) -> ResultCode;
-type GetMappedRawBitstream =
-	unsafe extern "C" fn(EncoderHandle, *mut *const c_void, *mut usize, *mut *const c_void, *mut usize) -> ResultCode;
+type GetMappedRecordFrame = unsafe extern "C" fn(
+	EncoderHandle,
+	*mut *const c_void,
+	*mut usize,
+	*mut u32,
+	*mut u32,
+	*mut u32,
+	*mut *const u32,
+	*mut usize,
+) -> ResultCode;
 
 struct Api {
 	// Must outlive every copied symbol pointer below.
@@ -631,7 +735,7 @@ struct Api {
 	get_image_view: GetImageView,
 	encode_scaled: EncodeScaled,
 	encode_scaled_layers: EncodeScaledLayers,
-	get_mapped_raw_bitstream: GetMappedRawBitstream,
+	get_mapped_record_frame: GetMappedRecordFrame,
 }
 
 /// The pinned library's soname.
@@ -723,10 +827,7 @@ impl Api {
 					get_image_view: symbol!("pyrowave_image_get_image_view", GetImageView),
 					encode_scaled: symbol!("pyrowave_encoder_encode_gpu_scaled", EncodeScaled),
 					encode_scaled_layers: symbol!("pyrowave_encoder_encode_gpu_scaled_layers", EncodeScaledLayers),
-					get_mapped_raw_bitstream: symbol!(
-						"pyrowave_encoder_get_mapped_raw_bitstream",
-						GetMappedRawBitstream
-					),
+					get_mapped_record_frame: symbol!("pyrowave_encoder_get_mapped_record_frame", GetMappedRecordFrame),
 					_library: library,
 				};
 				return Ok(Rc::new(api));
@@ -1295,26 +1396,37 @@ impl PyroWaveEncoder {
 	fn probe_mapped_buffers(device: &Device, handle: EncoderHandle) -> Option<MappedBufferIdentity> {
 		let mut bitstream_ptr: *const c_void = ptr::null();
 		let mut bitstream_size: usize = 0;
-		let mut meta_ptr: *const c_void = ptr::null();
-		let mut meta_size: usize = 0;
+		let mut coarse_words: u32 = 0;
+		let mut total_words: u32 = 0;
+		let mut non_zero_blocks: u32 = 0;
+		let mut start_bits_ptr: *const u32 = ptr::null();
+		let mut start_bits_words: usize = 0;
 		// SAFETY: out pointers are valid for the call; no GPU encode is in flight.
 		let result = unsafe {
-			(device.api.get_mapped_raw_bitstream)(
+			(device.api.get_mapped_record_frame)(
 				handle,
 				&mut bitstream_ptr,
 				&mut bitstream_size,
-				&mut meta_ptr,
-				&mut meta_size,
+				&mut coarse_words,
+				&mut total_words,
+				&mut non_zero_blocks,
+				&mut start_bits_ptr,
+				&mut start_bits_words,
 			)
 		};
-		if result != SUCCESS || bitstream_ptr.is_null() || meta_ptr.is_null() || bitstream_size == 0 || meta_size == 0 {
+		if result != SUCCESS
+			|| bitstream_ptr.is_null()
+			|| start_bits_ptr.is_null()
+			|| bitstream_size == 0
+			|| start_bits_words == 0
+		{
 			return None;
 		}
 		Some(MappedBufferIdentity {
 			bitstream_ptr: bitstream_ptr as usize,
 			bitstream_size,
-			meta_ptr: meta_ptr as usize,
-			meta_size,
+			meta_ptr: start_bits_ptr as usize,
+			meta_size: start_bits_words,
 		})
 	}
 
@@ -1338,24 +1450,30 @@ impl PyroWaveEncoder {
 	) -> Result<(MappedPyroWaveFrame<'a>, MappedBufferIdentity), EncodeFailure> {
 		let mut bitstream_ptr: *const c_void = ptr::null();
 		let mut bitstream_size: usize = 0;
-		let mut meta_ptr: *const c_void = ptr::null();
-		let mut meta_size: usize = 0;
+		let mut coarse_words: u32 = 0;
+		let mut total_words: u32 = 0;
+		let mut non_zero_blocks: u32 = 0;
+		let mut start_bits_ptr: *const u32 = ptr::null();
+		let mut start_bits_words: usize = 0;
 		// SAFETY: out pointers are valid for the call; PyroWave waits for the
 		// frame's fence before returning pointers to its persistently mapped
 		// readback buffers, which stay untouched while the encoder is borrowed.
 		check_frame(
 			unsafe {
-				(device.api.get_mapped_raw_bitstream)(
+				(device.api.get_mapped_record_frame)(
 					handle,
 					&mut bitstream_ptr,
 					&mut bitstream_size,
-					&mut meta_ptr,
-					&mut meta_size,
+					&mut coarse_words,
+					&mut total_words,
+					&mut non_zero_blocks,
+					&mut start_bits_ptr,
+					&mut start_bits_words,
 				)
 			},
 			EncodeStage::Wait,
 			SourceAccess::Completed,
-			"reading PyroWave mapped raw bitstream",
+			"reading PyroWave mapped record frame",
 		)?;
 		let encode_wait = encode_wait_start.map_or(fallback_encode_wait, |submitted| submitted.elapsed());
 		let invalid = |msg: &str| {
@@ -1366,34 +1484,34 @@ impl PyroWaveEncoder {
 				msg.to_string(),
 			)
 		};
-		if bitstream_ptr.is_null() || meta_ptr.is_null() || bitstream_size == 0 || meta_size == 0 {
-			return Err(invalid("PyroWave returned null or empty mapped bitstream buffers"));
+		if bitstream_ptr.is_null() || start_bits_ptr.is_null() || bitstream_size == 0 || start_bits_words == 0 {
+			return Err(invalid("PyroWave returned null or empty mapped record frame buffers"));
 		}
-		if !meta_size.is_multiple_of(std::mem::size_of::<RawBitstreamPacket>())
-			|| !(meta_ptr as usize).is_multiple_of(std::mem::align_of::<RawBitstreamPacket>())
-		{
-			return Err(invalid("PyroWave mapped metadata buffer is misaligned or truncated"));
+		if !(start_bits_ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
+			return Err(invalid("PyroWave mapped record-start bitmask is misaligned"));
 		}
 		let identity = MappedBufferIdentity {
 			bitstream_ptr: bitstream_ptr as usize,
 			bitstream_size,
-			meta_ptr: meta_ptr as usize,
-			meta_size,
+			meta_ptr: start_bits_ptr as usize,
+			meta_size: start_bits_words,
 		};
-		let meta_len = meta_size / std::mem::size_of::<RawBitstreamPacket>();
 		// SAFETY: pointers were checked non-null and aligned; lengths come from
 		// PyroWave's own host-mapped Vulkan buffers, which remain mapped and
 		// immutable until the next encode submission (`&mut self`).
 		let bitstream = unsafe { std::slice::from_raw_parts(bitstream_ptr.cast::<u8>(), bitstream_size) };
-		let meta = unsafe { std::slice::from_raw_parts(meta_ptr.cast::<RawBitstreamPacket>(), meta_len) };
-		let frame = MappedPyroWaveFrame::from_gpu_raw(
+		let record_start_bits = unsafe { std::slice::from_raw_parts(start_bits_ptr, start_bits_words) };
+		let frame = MappedPyroWaveFrame::from_gpu_record_frame(
 			visible_width,
 			visible_height,
 			chroma,
 			hdr,
 			narrow_range,
-			meta,
 			bitstream,
+			coarse_words,
+			total_words,
+			non_zero_blocks,
+			record_start_bits,
 			import,
 			submit,
 			encode_wait,
@@ -1910,7 +2028,7 @@ mod tests {
 		assert_eq!(SOURCE_URL, "https://github.com/Themaister/pyrowave");
 		assert_eq!(SOURCE_REVISION.len(), 40);
 		assert!(SOURCE_REVISION.chars().all(|c| c.is_ascii_hexdigit()));
-		assert_eq!(API_VERSION, (1, 1, 0));
+		assert_eq!(API_VERSION, (1, 2, 0));
 		let base = include_str!("../../../../../vendor/pyrowave-patches/UPSTREAM");
 		assert!(base.lines().any(|line| line == format!("commit {SOURCE_REVISION}")));
 		let nix_dependency = include_str!("../../../../../nix/pyrowave.nix");
@@ -1919,8 +2037,9 @@ mod tests {
 		assert!(nix_dependency.contains("../vendor/pyrowave"));
 		// The API additions exist only in the vendored header.
 		let header = include_str!("../../../../../vendor/pyrowave/pyrowave.h");
-		assert!(header.contains("#define PYROWAVE_API_VERSION_MINOR 1"));
+		assert!(header.contains("#define PYROWAVE_API_VERSION_MINOR 2"));
 		assert!(header.contains("pyrowave_encoder_encode_gpu_scaled_layers"));
+		assert!(header.contains("pyrowave_encoder_get_mapped_record_frame"));
 	}
 
 	#[test]

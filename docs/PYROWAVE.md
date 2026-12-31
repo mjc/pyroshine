@@ -20,7 +20,7 @@ series in `vendor/pyrowave-patches/`, and is never edited by hand.
 
 - upstream: `https://github.com/Themaister/pyrowave`
 - base: `vendor/pyrowave-patches/UPSTREAM` (`a32b05e03d70826b19d4d11ff74fe166ed74371b`)
-- C API: 1.1.0 (upstream 1.0 plus the series' additions)
+- C API: 1.2.0 (upstream 1.0 plus the series' additions)
 - Granite: `53090429539bf3404250d18fe58db971f0907c04`
 - Volk: `47cddf7ed97b94118a08aacb548a411188e016cc`
 - Vulkan-Headers: `6802bb4733b63ed5efd3adb308a6c885ef180ea1`
@@ -55,7 +55,7 @@ executable's directory (`/opt/pyroshine/lib` for the portable install,
 for `libpyrowave-shared.so.1` and `libpyrowave-shared.so`. Administrators and
 developers may set `MOONSHINE_PYROWAVE_LIBRARY` to one explicit library path
 for packaging tests or diagnostics. When set, no fallback path is attempted;
-the library must expose exactly C API 1.1.0, so an unpatched upstream build is
+the library must expose exactly C API 1.2.0, so an unpatched upstream build is
 rejected.
 
 ## Capability and negotiation extension
@@ -79,7 +79,7 @@ rtpmap; MPEG-2 and H.263+ need an `MPV`/`H263` rtpmap, which Pyroshine never
 sends. Current Pyrolight announces `bitStreamFormat` `16` to a host that
 advertises the high bits and `3` to one that advertises only the legacy bits.
 
-The server advertises a chroma bit only after loading API 1.1.0, matching
+The server advertises a chroma bit only after loading API 1.2.0, matching
 PyroWave to the capture-verified Vulkan adapter, confirming external-memory
 interoperability, and creating the corresponding SDR encoder. It advertises the
 shared HDR bit only when every advertised chroma mode also passes its 10-bit

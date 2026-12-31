@@ -36,6 +36,7 @@ EXPORTS
 	pyrowave_encoder_packetize
 	pyrowave_encoder_packetize_with_padding
 	pyrowave_encoder_get_mapped_raw_bitstream
+	pyrowave_encoder_get_mapped_record_frame
 	pyrowave_encoder_get_num_active_blocks
 	pyrowave_encoder_compute_block_active_words
 	pyrowave_encoder_destroy

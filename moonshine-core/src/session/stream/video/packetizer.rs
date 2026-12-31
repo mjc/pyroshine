@@ -746,7 +746,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 	video_frame_header.serialize(&mut header_bytes);
 	let record_mode = pyrowave_dialect == Some(PyroWaveDialect::RecordFramed);
 
-	let coarse = if record_mode {
+	let coarse = if record_mode && mapped.coarse_bytes().is_none() {
 		if encoded_bytes < 8 || requested_shard_payload_size < 16 {
 			return Err(());
 		}
@@ -823,6 +823,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 	let first_sequence = *sequence_number;
 	let mut critical_end = 8usize;
 	let mut detail_seen = false;
+	let mut deferred_record_starts: Option<(usize, &[u32])> = None;
 	{
 		let mut writer = ShardPayloadWriter::new(
 			&mut shard_buf,
@@ -995,33 +996,46 @@ pub(crate) fn prepare_pyrowave_mapped(
 			}
 		}
 		if record_mode {
-			let mut frame_offset = 8usize;
-			for_each_active_prefetched(meta, bitstream, |pkt| {
-				let start = pkt.offset_u32 as usize * 4;
-				let len = pkt.num_words as usize * 4;
-				debug_assert!(len >= 8 && start + len <= bitstream.len());
-				let block = &bitstream[start..start + len];
-				let header_u64 = u64::from_le_bytes(block[0..8].try_into().unwrap());
-				let w0 = header_u64 as u32;
-				let w1 = (header_u64 >> 32) as u32;
-				let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
-				if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes != len {
+			if let (Some(contiguous), Some(coarse_bytes), Some(start_bits)) = (
+				mapped.contiguous_payload(),
+				mapped.coarse_bytes(),
+				mapped.record_start_bits(),
+			) {
+				if coarse_bytes > contiguous.len() || (coarse_bytes & 3) != 0 {
 					return Err(());
 				}
-				if (w1 >> 8) as usize >= coarse {
-					detail_seen = true;
-				} else if detail_seen {
-					return Err(());
-				} else {
-					critical_end = frame_offset + rec_bytes;
-				}
-				if writer.at_shard_boundary() {
-					writer.mark_current_shard_record_start();
-				}
-				writer.write_slice(block);
-				frame_offset += len;
-				Ok(())
-			})?;
+				critical_end = 8 + coarse_bytes;
+				writer.write_slice(contiguous);
+				deferred_record_starts = Some((contiguous.len(), start_bits));
+			} else {
+				let mut frame_offset = 8usize;
+				for_each_active_prefetched(meta, bitstream, |pkt| {
+					let start = pkt.offset_u32 as usize * 4;
+					let len = pkt.num_words as usize * 4;
+					debug_assert!(len >= 8 && start + len <= bitstream.len());
+					let block = &bitstream[start..start + len];
+					let header_u64 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+					let w0 = header_u64 as u32;
+					let w1 = (header_u64 >> 32) as u32;
+					let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
+					if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes != len {
+						return Err(());
+					}
+					if (w1 >> 8) as usize >= coarse {
+						detail_seen = true;
+					} else if detail_seen {
+						return Err(());
+					} else {
+						critical_end = frame_offset + rec_bytes;
+					}
+					if writer.at_shard_boundary() {
+						writer.mark_current_shard_record_start();
+					}
+					writer.write_slice(block);
+					frame_offset += len;
+					Ok(())
+				})?;
+			}
 		} else if pyrowave_dialect == Some(PyroWaveDialect::NativeWireV1)
 			&& let Some(contiguous) = mapped.contiguous_payload()
 		{
@@ -1042,6 +1056,29 @@ pub(crate) fn prepare_pyrowave_mapped(
 			})?;
 		}
 		writer.finish();
+	}
+
+	if let Some((payload_len, start_bits)) = deferred_record_starts {
+		// Mark shards whose exact start offset aligns with a PyroWave block
+		// record boundary using the GPU-written bitmask (1 bit per u32 word).
+		let mut block_start = 0usize;
+		let mut shard_idx = 1usize;
+		for (block_idx, block) in blocks.iter().enumerate() {
+			shard_buf.select_block(block_start, block.shard_count());
+			let start_local = usize::from(block_idx == 0);
+			for local in start_local..block.data {
+				let frame_byte = shard_idx * requested_shard_payload_size;
+				shard_idx += 1;
+				let bs_byte = frame_byte - (VIDEO_FRAME_HEADER_SIZE + 8);
+				if (bs_byte & 3) == 0 && bs_byte < payload_len {
+					let w = bs_byte >> 2;
+					if (start_bits[w >> 5] >> (w & 31)) & 1 != 0 {
+						shard_buf.shard_mut(local)[NV_PACKET_OFFSET + 9] |= 0x80;
+					}
+				}
+			}
+			block_start += block.shard_count();
+		}
 	}
 
 	if record_mode {
@@ -2962,6 +2999,177 @@ mod tests {
 			let actual = mapped_p.finish_prepared(prepared).unwrap();
 			assert_eq!(mapped_seq, ref_seq);
 			assert_eq!(actual.as_bytes(), expected.as_bytes());
+		}
+	}
+
+	#[test]
+	fn prepare_pyrowave_mapped_record_frame_matches_reference() {
+		use super::super::format::ChromaFormat;
+		use super::super::pyrowave::MappedPyroWaveFrame;
+		use std::time::Duration;
+
+		let build_frame = |width: u32, height: u32, coarse_lens: &[usize], detail_lens: &[usize]| {
+			let blocks_dim = |extent: usize| ((extent.div_ceil(32) * 32).max(128) >> 5).div_ceil(32);
+			let coarse_limit = blocks_dim(width as usize) * blocks_dim(height as usize) * 12;
+			let mut bitstream = Vec::new();
+			let mut start_bits = Vec::new();
+			let mut push_block = |block_idx: usize, words: usize, seed: u8| {
+				let start_word = bitstream.len() / 4;
+				let bw = start_word >> 5;
+				if start_bits.len() <= bw {
+					start_bits.resize(bw + 1, 0u32);
+				}
+				start_bits[bw] |= 1u32 << (start_word & 31);
+				let w0: u32 = ((words as u32) << 16) | (3u32 << 28);
+				let w1: u32 = (block_idx as u32) << 8;
+				bitstream.extend_from_slice(&w0.to_le_bytes());
+				bitstream.extend_from_slice(&w1.to_le_bytes());
+				for i in 8..words * 4 {
+					bitstream.push(seed.wrapping_add(i as u8));
+				}
+			};
+			for (i, &words) in coarse_lens.iter().enumerate() {
+				assert!(i < coarse_limit);
+				push_block(i, words, 0x10 + i as u8);
+			}
+			let coarse_words: u32 = coarse_lens.iter().map(|&w| w as u32).sum();
+			for (i, &words) in detail_lens.iter().enumerate() {
+				push_block(coarse_limit + i, words, 0x80u8.wrapping_add(i as u8));
+			}
+			let total_words = (bitstream.len() / 4) as u32;
+			let nz = (coarse_lens.len() + detail_lens.len()) as u32;
+			let min_bit_words = (total_words as usize).div_ceil(32).max(1);
+			if start_bits.len() < min_bit_words {
+				start_bits.resize(min_bit_words, 0);
+			}
+			// Append trailing garbage words to prove contiguous copy stops at total_words.
+			bitstream.extend_from_slice(&[0xa5u8; 32]);
+			(bitstream, coarse_words, total_words, nz, start_bits)
+		};
+
+		// Covers normal multi-FEC-block (small payload forces >1 block), coarse-only,
+		// detail-only, and blank frames.
+		let normal_detail: Vec<usize> = (0..180).map(|i| 2 + (i * 7) % 19).collect();
+		let cases: [(&str, &[usize], &[usize]); 4] = [
+			("mixed", &[4, 2, 6, 3, 5, 2], &normal_detail),
+			("coarse_only", &[4, 8, 2, 6], &[]),
+			("detail_only", &[], &[2, 5, 3, 7, 4]),
+			("blank", &[], &[]),
+		];
+		for (name, coarse_lens, detail_lens) in cases {
+			let (bitstream, coarse_words, total_words, nz, start_bits) =
+				build_frame(1920, 1080, coarse_lens, detail_lens);
+			let mapped = MappedPyroWaveFrame::from_gpu_record_frame(
+				1920,
+				1080,
+				ChromaFormat::Yuv420,
+				true,
+				false,
+				&bitstream,
+				coarse_words,
+				total_words,
+				nz,
+				&start_bits,
+				Duration::ZERO,
+				Duration::ZERO,
+				Duration::ZERO,
+			)
+			.unwrap();
+			let flat = mapped.to_vec();
+			assert_eq!(flat.len(), 8 + total_words as usize * 4, "{name}");
+
+			let layouts = [FecBlockLayout::GameStream, FecBlockLayout::Extended];
+			let packet_sizes = [
+				NV_VIDEO_PACKET_SIZE + 16,
+				NV_VIDEO_PACKET_SIZE + 17, // unaligned payload stride (bs_byte & 3 != 0)
+				NV_VIDEO_PACKET_SIZE + 32,
+				NV_VIDEO_PACKET_SIZE + 64,
+			];
+			for layout in layouts {
+				for encrypt in [false, true] {
+					for fec in [0u8, 20] {
+						for packet_size in packet_sizes {
+							let mut ref_p = packetizer_with(encrypt);
+							ref_p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+							ref_p.set_fec_layout(layout);
+							let mut ref_seq = 17;
+							let expected = ref_p
+								.packetize(&flat, FrameType::Key, packet_size, 0, fec, 9, &mut ref_seq, 1234, 5)
+								.unwrap();
+
+							let mut fast_p = packetizer_with(encrypt);
+							fast_p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+							fast_p.set_fec_layout(layout);
+							let pool = fast_p.shard_pool();
+							let mut fast_seq = 17;
+							let mut warn = None;
+							let prepared = prepare_pyrowave_mapped(
+								&mapped,
+								&pool,
+								Some(PyroWaveDialect::RecordFramed),
+								layout,
+								encrypt,
+								FrameType::Key,
+								packet_size,
+								0,
+								fec,
+								9,
+								&mut fast_seq,
+								1234,
+								5,
+								&mut warn,
+							)
+							.unwrap();
+							let actual = fast_p.finish_prepared(prepared).unwrap();
+							assert_eq!(
+								fast_seq, ref_seq,
+								"{name} {layout:?} enc={encrypt} fec={fec} pkt={packet_size}"
+							);
+							assert_eq!(
+								actual.as_bytes(),
+								expected.as_bytes(),
+								"{name} {layout:?} enc={encrypt} fec={fec} pkt={packet_size}"
+							);
+
+							// NativeWireV1 must also accept the same zero-meta frame identically.
+							let mut ref_n = packetizer_with(encrypt);
+							ref_n.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+							ref_n.set_fec_layout(layout);
+							let mut ref_n_seq = 17;
+							let expected_n = ref_n
+								.packetize(&flat, FrameType::Key, packet_size, 0, fec, 9, &mut ref_n_seq, 1234, 5)
+								.unwrap();
+
+							let mut fast_n = packetizer_with(encrypt);
+							fast_n.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+							fast_n.set_fec_layout(layout);
+							let pool_n = fast_n.shard_pool();
+							let mut fast_n_seq = 17;
+							let mut warn_n = None;
+							let prepared_n = prepare_pyrowave_mapped(
+								&mapped,
+								&pool_n,
+								Some(PyroWaveDialect::NativeWireV1),
+								layout,
+								encrypt,
+								FrameType::Key,
+								packet_size,
+								0,
+								fec,
+								9,
+								&mut fast_n_seq,
+								1234,
+								5,
+								&mut warn_n,
+							)
+							.unwrap();
+							let actual_n = fast_n.finish_prepared(prepared_n).unwrap();
+							assert_eq!(fast_n_seq, ref_n_seq);
+							assert_eq!(actual_n.as_bytes(), expected_n.as_bytes());
+						}
+					}
+				}
+			}
 		}
 	}
 }
