@@ -173,7 +173,8 @@ fn kcmp_file(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
 	let [a, b] = [a, b].map(|fd| libc::c_ulong::from(fd.as_raw_fd().unsigned_abs()));
 
 	// SAFETY: syscall with scalar arguments; fds are only compared, not accessed.
-	let result = unsafe { libc::syscall(libc::SYS_kcmp, libc::getpid(), libc::getpid(), KCMP_FILE, a, b) };
+	let pid = unsafe { libc::getpid() };
+	let result = unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, a, b) };
 	if result < 0 {
 		return Err(io::Error::last_os_error());
 	}
@@ -196,14 +197,14 @@ pub(crate) fn same_buffer(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
 
 /// Identity of a DMA-BUF: the device and inode number of its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BufferId {
+pub(crate) struct BufferId {
 	dev: libc::dev_t,
 	ino: libc::ino_t,
 }
 
 impl BufferId {
 	/// Read the identity of the file behind `fd` with `fstat(2)`.
-	fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
+	pub(crate) fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
 		let mut stat = MaybeUninit::<libc::stat>::uninit();
 		// SAFETY: `fd` is open, and `stat` has room for a `struct stat`.
 		if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } < 0 {

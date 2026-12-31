@@ -20,7 +20,7 @@ use pixelforge::VideoContext;
 use super::format::{
 	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
 };
-use super::pipeline::dmabuf::same_buffer;
+use super::pipeline::dmabuf::{BufferId, same_buffer};
 use super::pipeline::failure::{EncodeFailure, EncodeStage, Recovery, SourceAccess};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayContent, OverlayFormat};
 use serde::{Deserialize, Serialize};
@@ -1022,6 +1022,7 @@ struct ImportedImage {
 struct CachedImageEntry<T> {
 	value: T,
 	identity_fd: OwnedFd,
+	buffer_id: Option<BufferId>,
 	width: u32,
 	height: u32,
 	format: vk::Format,
@@ -1032,12 +1033,17 @@ struct CachedImageEntry<T> {
 }
 
 impl<T> CachedImageEntry<T> {
-	fn matches(&self, desc: &DmabufDesc<'_>, format: vk::Format) -> bool {
+	fn matches(&self, desc: &DmabufDesc<'_>, format: vk::Format, desc_buffer_id: Option<BufferId>) -> bool {
 		if self.width != desc.width
 			|| self.height != desc.height
 			|| self.format != format
 			|| self.modifier != desc.modifier
 			|| self.plane_count != desc.plane_count
+		{
+			return false;
+		}
+		if let (Some(cached), Some(incoming)) = (self.buffer_id, desc_buffer_id)
+			&& cached != incoming
 		{
 			return false;
 		}
@@ -1100,7 +1106,12 @@ impl<T> ImageCache<T> {
 			self.calls_since_sweep = 0;
 			self.sweep(now);
 		}
-		if let Some(pos) = self.entries.iter().position(|entry| entry.matches(desc, format)) {
+		let desc_buffer_id = desc.planes().first().and_then(|&(fd, _, _)| BufferId::of(fd).ok());
+		if let Some(pos) = self
+			.entries
+			.iter()
+			.position(|entry| entry.matches(desc, format, desc_buffer_id))
+		{
 			self.hits += 1;
 			Some(self.entries.swap_remove(pos))
 		} else {
@@ -1722,6 +1733,7 @@ impl PyroWaveEncoder {
 					format!("duplicating DMA-BUF identity fd: {e}"),
 				)
 			})?;
+			let buffer_id = BufferId::of(first_fd).ok();
 			let (image, view) = Self::import_image(device, desc)?;
 			*imports_this_window += 1;
 			let mut layouts = [(0u32, 0u32); 4];
@@ -1731,6 +1743,7 @@ impl PyroWaveEncoder {
 			let entry = CachedImageEntry {
 				value: (image, view),
 				identity_fd,
+				buffer_id,
 				width: desc.width,
 				height: desc.height,
 				format,
@@ -2170,6 +2183,7 @@ mod tests {
 			CachedImageEntry {
 				value: Resource(Rc::clone(&live)),
 				identity_fd: file.try_clone().unwrap().into(),
+				buffer_id: BufferId::of(file.as_fd()).ok(),
 				width,
 				height: 1080,
 				format: vk::Format::B8G8R8A8_UNORM,
