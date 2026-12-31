@@ -22,6 +22,24 @@ const MAX_PACING_SEGMENTS: usize = 64;
 /// sendmsg rate (≈11k/s at 2 Gb/s), which pacing already spreads.
 const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
 
+/// Maximum GSO super-packets submitted in one `sendmmsg` call when kernel EDT
+/// pacing (`SO_TXTIME` + `fq`) is active. 32 × 16 = 512 shards (~710 KiB),
+/// covering a full 4K60 PyroWave frame in one syscall.
+#[cfg(target_os = "linux")]
+const TXTIME_BATCH_LEN: usize = 32;
+/// `SO_SNDBUF` target (doubled by the kernel) applied ONLY to connected EDT
+/// peer sockets backed by an `fq` qdisc so one paced frame fits without
+/// `WouldBlock`, while staying well below `fq`'s 100-packet `flow_plimit`.
+#[cfg(target_os = "linux")]
+const TXTIME_SNDBUF_BYTES: usize = 1024 * 1024;
+/// Bound how far ahead of `CLOCK_MONOTONIC` we enqueue EDT timestamps into
+/// `fq` when frames arrive back-to-back, preventing `flow_plimit` overflow.
+#[cfg(target_os = "linux")]
+const TXTIME_MAX_LOOKAHEAD_NS: u64 = 6_000_000;
+/// Target lead left when sleeping off excess EDT lookahead.
+#[cfg(target_os = "linux")]
+const TXTIME_LOOKAHEAD_RESUME_NS: u64 = 2_000_000;
+
 /// Keep the uncontended raw-send path without keeping `EPOLLOUT` registered on
 /// Tokio's reactor. On the rare `WouldBlock`, dedicated `video-tx` threads wait
 /// directly in `poll(POLLOUT)` (checking `should_stop` every millisecond), while
@@ -509,6 +527,186 @@ fn send_gso_connected(socket: &std::net::UdpSocket, chunk: &[u8], segment_size: 
 	}
 }
 
+#[cfg(target_os = "linux")]
+fn monotonic_now_ns() -> u64 {
+	let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+	// SAFETY: `ts` is a valid stack timespec for `CLOCK_MONOTONIC`.
+	unsafe {
+		libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts);
+	}
+	(ts.tv_sec as u64)
+		.saturating_mul(1_000_000_000)
+		.saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn enable_socket_txtime(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+	use std::os::fd::AsRawFd;
+
+	#[repr(C)]
+	struct SockTxtime {
+		clockid: libc::clockid_t,
+		flags: u32,
+	}
+	const SO_TXTIME: libc::c_int = 61;
+
+	let cfg = SockTxtime {
+		clockid: libc::CLOCK_MONOTONIC,
+		flags: 0,
+	};
+	// SAFETY: `socket` is an open UDP descriptor and `cfg` matches Linux's
+	// `struct sock_txtime` layout for `SO_TXTIME`.
+	let rc = unsafe {
+		libc::setsockopt(
+			socket.as_raw_fd(),
+			libc::SOL_SOCKET,
+			SO_TXTIME,
+			(&raw const cfg).cast(),
+			std::mem::size_of::<SockTxtime>() as libc::socklen_t,
+		)
+	};
+	if rc < 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	let _ = socket2::SockRef::from(socket).set_send_buffer_size(TXTIME_SNDBUF_BYTES);
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn peer_qdisc_supports_txtime(peer: SocketAddr) -> Option<String> {
+	let unspecified = if peer.is_ipv4() {
+		std::net::IpAddr::from([0, 0, 0, 0])
+	} else {
+		std::net::IpAddr::from([0u16; 8])
+	};
+	let (interface, ifindex) = crate::webserver::routed_interface(unspecified, peer.ip())?;
+	match super::qdisc_stats::supports_monotonic_txtime(ifindex) {
+		Ok(true) => Some(interface),
+		Ok(false) => {
+			tracing::debug!(
+				interface,
+				%peer,
+				"Egress qdisc does not honor CLOCK_MONOTONIC SO_TXTIME; keeping userspace pacing"
+			);
+			None
+		},
+		Err(error) => {
+			tracing::debug!(%error, interface, %peer, "Cannot inspect egress qdisc for SO_TXTIME");
+			None
+		},
+	}
+}
+
+/// Submit up to [`TXTIME_BATCH_LEN`] GSO super-packets in one `sendmmsg` call,
+/// tagging each with `SCM_TXTIME` (and `UDP_SEGMENT` when multi-segment) so
+/// `sch_fq` paces departure in kernel space without per-chunk sleeps.
+#[cfg(target_os = "linux")]
+fn send_gso_txtime_batch(
+	socket: &std::net::UdpSocket,
+	chunks: &[&[u8]],
+	deadlines_ns: &[u64],
+	segment_size: usize,
+) -> std::io::Result<usize> {
+	use std::os::fd::AsRawFd;
+
+	const SCM_TXTIME: libc::c_int = 61;
+
+	debug_assert!(!chunks.is_empty());
+	debug_assert_eq!(chunks.len(), deadlines_ns.len());
+	let count = chunks.len().min(TXTIME_BATCH_LEN);
+	let seg = u16::try_from(segment_size).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+
+	// SAFETY: `CMSG_SPACE(2) + CMSG_SPACE(8)` is 48 bytes on 64-bit Linux,
+	// strictly within our 8-byte-aligned 64-byte per-message control buffer.
+	let seg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+	let txtime_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u64>() as u32) as usize };
+	debug_assert!(seg_space + txtime_space <= 64);
+
+	#[repr(C, align(8))]
+	#[derive(Clone, Copy)]
+	struct CmsgBuf([u8; 64]);
+
+	let mut iovs = [libc::iovec {
+		iov_base: std::ptr::null_mut(),
+		iov_len: 0,
+	}; TXTIME_BATCH_LEN];
+	let mut cmsgs = [CmsgBuf([0u8; 64]); TXTIME_BATCH_LEN];
+	// SAFETY: `mmsghdr` is an all-zero-valid C struct populated below before use.
+	let mut msgs: [libc::mmsghdr; TXTIME_BATCH_LEN] = unsafe { std::mem::zeroed() };
+
+	for i in 0..count {
+		let chunk = chunks[i];
+		let txtime = deadlines_ns[i];
+		iovs[i] = libc::iovec {
+			iov_base: chunk.as_ptr().cast_mut().cast(),
+			iov_len: chunk.len(),
+		};
+		let hdr = &mut msgs[i].msg_hdr;
+		hdr.msg_iov = &raw mut iovs[i];
+		hdr.msg_iovlen = 1;
+		hdr.msg_control = cmsgs[i].0.as_mut_ptr().cast();
+
+		if chunk.len() > segment_size {
+			hdr.msg_controllen = (seg_space + txtime_space) as _;
+			// SAFETY: `msg_control` is valid, 8-byte aligned, and sized for
+			// `UDP_SEGMENT` (`u16`) followed by `SCM_TXTIME` (`u64`).
+			unsafe {
+				let cmsg_seg = libc::CMSG_FIRSTHDR(hdr);
+				(*cmsg_seg).cmsg_level = libc::SOL_UDP;
+				(*cmsg_seg).cmsg_type = libc::UDP_SEGMENT;
+				(*cmsg_seg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+				std::ptr::copy_nonoverlapping(
+					seg.to_ne_bytes().as_ptr(),
+					libc::CMSG_DATA(cmsg_seg),
+					std::mem::size_of::<u16>(),
+				);
+
+				let cmsg_tx = libc::CMSG_NXTHDR(hdr, cmsg_seg);
+				debug_assert!(!cmsg_tx.is_null());
+				(*cmsg_tx).cmsg_level = libc::SOL_SOCKET;
+				(*cmsg_tx).cmsg_type = SCM_TXTIME;
+				(*cmsg_tx).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u64>() as u32) as _;
+				std::ptr::copy_nonoverlapping(
+					txtime.to_ne_bytes().as_ptr(),
+					libc::CMSG_DATA(cmsg_tx),
+					std::mem::size_of::<u64>(),
+				);
+			}
+		} else {
+			hdr.msg_controllen = txtime_space as _;
+			// SAFETY: `msg_control` is valid, 8-byte aligned, and sized for one `u64` cmsg.
+			unsafe {
+				let cmsg_tx = libc::CMSG_FIRSTHDR(hdr);
+				(*cmsg_tx).cmsg_level = libc::SOL_SOCKET;
+				(*cmsg_tx).cmsg_type = SCM_TXTIME;
+				(*cmsg_tx).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u64>() as u32) as _;
+				std::ptr::copy_nonoverlapping(
+					txtime.to_ne_bytes().as_ptr(),
+					libc::CMSG_DATA(cmsg_tx),
+					std::mem::size_of::<u64>(),
+				);
+			}
+		}
+	}
+
+	// SAFETY: `socket` is a valid non-blocking connected UDP descriptor, and
+	// `msgs[..count]` reference pinned stack arrays (`iovs`, `cmsgs`) and
+	// caller-borrowed `chunks` slices that stay live for the syscall.
+	let sent = unsafe {
+		libc::sendmmsg(
+			socket.as_raw_fd(),
+			msgs.as_mut_ptr(),
+			count as libc::c_uint,
+			libc::MSG_DONTWAIT,
+		)
+	};
+	if sent < 0 {
+		Err(std::io::Error::last_os_error())
+	} else {
+		Ok(sent as usize)
+	}
+}
+
 pub(crate) struct UdpGsoSocket {
 	#[cfg(test)]
 	pub(super) faults: SendFaults,
@@ -519,6 +717,10 @@ pub(crate) struct UdpGsoSocket {
 	qos: bool,
 	udp_state: UdpSocketState,
 	disable_gso: bool,
+	disable_txtime: bool,
+	txtime_enabled: bool,
+	#[cfg(target_os = "linux")]
+	last_txtime_ns: Option<u64>,
 	direct_pacing: bool,
 	pacing_timer: Option<PacingTimer>,
 	pacing_timer_initialized: bool,
@@ -547,6 +749,9 @@ impl UdpGsoSocket {
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
 		// Diagnostic-only bypass; intentionally not a user-facing tuning knob.
 		let disable_gso = std::env::var_os("MOONSHINE_VIDEO_DISABLE_GSO").is_some();
+		let disable_txtime = std::env::var("MOONSHINE_VIDEO_TXTIME")
+			.ok()
+			.is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off"));
 		if disable_gso {
 			tracing::warn!("Video UDP GSO disabled by MOONSHINE_VIDEO_DISABLE_GSO; using per-shard sends");
 		} else if udp_state.max_gso_segments() > 1 {
@@ -564,6 +769,10 @@ impl UdpGsoSocket {
 			qos: false,
 			udp_state,
 			disable_gso,
+			disable_txtime,
+			txtime_enabled: false,
+			#[cfg(target_os = "linux")]
+			last_txtime_ns: None,
 			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
@@ -587,21 +796,56 @@ impl UdpGsoSocket {
 	pub(crate) fn sync_peer(&mut self, peer: Option<SocketAddr>) {
 		let Some(addr) = peer else {
 			self.connected = None;
+			self.txtime_enabled = false;
+			#[cfg(target_os = "linux")]
+			{
+				self.last_txtime_ns = None;
+			}
 			return;
 		};
 		if self.connected.as_ref().is_some_and(|(cur, _)| *cur == addr) {
 			return;
 		}
 		self.connected = None;
+		self.txtime_enabled = false;
+		#[cfg(target_os = "linux")]
+		{
+			self.last_txtime_ns = None;
+		}
 		if let Some(std_socket) = ReadableUdpSocket::open_connected_peer(
 			self.socket.as_std(),
 			addr,
 			crate::session::stream::qos::MediaClass::Video,
 			self.qos,
-		) && let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_socket)
-			&& let Ok(readable) = ReadableUdpSocket::from_tokio(tokio_sock)
-		{
-			self.connected = Some((addr, readable));
+		) {
+			#[cfg(target_os = "linux")]
+			if self.direct_pacing
+				&& !self.disable_gso
+				&& !self.disable_txtime
+				&& self.udp_state.max_gso_segments() > 1
+				&& let Some(interface) = peer_qdisc_supports_txtime(addr)
+			{
+				match enable_socket_txtime(&std_socket) {
+					Ok(()) => {
+						self.txtime_enabled = true;
+						tracing::info!(
+							interface,
+							%addr,
+							"Video transport enabled kernel EDT pacing (SO_TXTIME + sendmmsg)"
+						);
+					},
+					Err(error) => {
+						tracing::debug!(%error, interface, %addr, "SO_TXTIME unavailable; keeping userspace pacing");
+					},
+				}
+			}
+			if let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_socket)
+				&& let Ok(readable) = ReadableUdpSocket::from_tokio(tokio_sock)
+			{
+				self.connected = Some((addr, readable));
+			} else {
+				self.txtime_enabled = false;
+			}
 		}
 	}
 
@@ -738,8 +982,158 @@ impl UdpGsoSocket {
 		let mut preceding_wire_bytes = 0u64;
 
 		let (bytes, outcome) = batch.transport_parts();
+
+		#[cfg(target_os = "linux")]
+		let mut txtime_chunk_offset = 0usize;
+		#[cfg(target_os = "linux")]
+		if self.txtime_enabled
+			&& self.direct_pacing
+			&& gso_active
+			&& !pacer.segment_duration.is_zero()
+			&& self.connected.as_ref().is_some_and(|(cur, _)| *cur == addr)
+		{
+			let mut started_ns = monotonic_now_ns();
+			let origin_offset_ns = pacing_origin
+				.saturating_duration_since(started)
+				.as_nanos()
+				.min(u128::from(u64::MAX)) as u64;
+			let mut origin_ns = started_ns.saturating_add(origin_offset_ns);
+			if let Some(prev_end_ns) = self.last_txtime_ns
+				&& prev_end_ns > origin_ns
+			{
+				origin_ns = prev_end_ns;
+			}
+			// Keep at most TXTIME_MAX_LOOKAHEAD_NS queued ahead in `fq` so
+			// back-to-back burst frames cannot overrun `fq`'s flow_plimit.
+			if origin_ns > started_ns.saturating_add(TXTIME_MAX_LOOKAHEAD_NS) {
+				let wait_ns = origin_ns
+					.saturating_sub(started_ns)
+					.saturating_sub(TXTIME_LOOKAHEAD_RESUME_NS);
+				if wait_ns > 0 {
+					let now = Instant::now();
+					sleep_until_direct(now, now + Duration::from_nanos(wait_ns), &mut should_stop)?;
+					started_ns = monotonic_now_ns();
+					if origin_ns < started_ns {
+						origin_ns = started_ns;
+					}
+				}
+			}
+
+			let mut txtime_failed = false;
+			let mut chunk_iter = bytes.chunks(chunk_bytes).peekable();
+			let mut chunk_buf: [&[u8]; TXTIME_BATCH_LEN] = [&[]; TXTIME_BATCH_LEN];
+			let mut deadline_buf = [0u64; TXTIME_BATCH_LEN];
+			let mut wire_buf = [0u64; TXTIME_BATCH_LEN];
+			let mut seg_buf = [0usize; TXTIME_BATCH_LEN];
+			let mut batch_preceding_wire = 0u64;
+
+			while chunk_iter.peek().is_some() && !txtime_failed {
+				if should_stop() {
+					return None;
+				}
+				let mut batch_len = 0usize;
+				while batch_len < TXTIME_BATCH_LEN {
+					let Some(chunk) = chunk_iter.next() else {
+						break;
+					};
+					let chunk_segments = chunk.len().div_ceil(shard_size);
+					let chunk_wire = u64::try_from(chunk.len()).unwrap_or(u64::MAX).saturating_add(
+						u64::try_from(chunk_segments)
+							.unwrap_or(u64::MAX)
+							.saturating_mul(header_size),
+					);
+					let offset_ns = scaled_duration(
+						scheduled_pacing_duration,
+						batch_preceding_wire,
+						stats.planned_wire_bytes,
+					)
+					.as_nanos()
+					.min(u128::from(u64::MAX)) as u64;
+					chunk_buf[batch_len] = chunk;
+					deadline_buf[batch_len] = origin_ns.saturating_add(offset_ns);
+					wire_buf[batch_len] = chunk_wire;
+					seg_buf[batch_len] = chunk_segments;
+					batch_preceding_wire = batch_preceding_wire.saturating_add(chunk_wire);
+					batch_len += 1;
+				}
+
+				let mut sent_in_batch = 0usize;
+				let conn = &self.connected.as_ref().expect("checked connected peer").1;
+				while sent_in_batch < batch_len {
+					if should_stop() {
+						return None;
+					}
+					let mut sent_now = 0usize;
+					let res = send_with_readiness(
+						conn,
+						true,
+						&mut should_stop,
+						&mut stats.would_block_events,
+						&mut stats.writable_wait,
+						|| {
+							#[cfg(test)]
+							if self.faults.reject_gso {
+								return Err(std::io::ErrorKind::InvalidInput.into());
+							}
+							match send_gso_txtime_batch(
+								conn.as_std(),
+								&chunk_buf[sent_in_batch..batch_len],
+								&deadline_buf[sent_in_batch..batch_len],
+								shard_size,
+							) {
+								Ok(n) if n > 0 => {
+									sent_now = n;
+									Ok(())
+								},
+								Ok(_) => Err(std::io::ErrorKind::WouldBlock.into()),
+								Err(e) => Err(e),
+							}
+						},
+					)
+					.await?;
+
+					match res {
+						Ok(()) => {
+							for i in sent_in_batch..sent_in_batch + sent_now {
+								stats.gso_sends = stats.gso_sends.saturating_add(1);
+								stats.final_chunk_segments = seg_buf[i];
+								stats.final_chunk_bytes = chunk_buf[i].len();
+								outcome.attempted_datagrams += seg_buf[i];
+								outcome.attempted_payload_bytes += chunk_buf[i].len();
+								outcome.submitted_datagrams += seg_buf[i];
+								outcome.submitted_payload_bytes += chunk_buf[i].len();
+								preceding_wire_bytes = preceding_wire_bytes.saturating_add(wire_buf[i]);
+							}
+							sent_in_batch += sent_now;
+							txtime_chunk_offset += sent_now;
+						},
+						Err(error) => {
+							tracing::warn!(%error, "SO_TXTIME sendmmsg failed; falling back to userspace pacing");
+							self.txtime_enabled = false;
+							self.last_txtime_ns = None;
+							txtime_failed = true;
+							break;
+						},
+					}
+				}
+			}
+
+			if !txtime_failed {
+				let frame_span_ns = scheduled_pacing_duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+				self.last_txtime_ns = Some(origin_ns.saturating_add(frame_span_ns));
+				stats.outcome = *outcome;
+				stats.wire_bytes = wire_bytes(outcome.submitted_payload_bytes, outcome.submitted_datagrams, addr);
+				stats.elapsed = Instant::now().saturating_duration_since(started);
+				return Some(stats);
+			}
+		}
+
 		let mut last_now = started;
-		for chunk in bytes.chunks(chunk_bytes) {
+		#[cfg(target_os = "linux")]
+		let remaining_bytes = &bytes[txtime_chunk_offset.saturating_mul(chunk_bytes).min(bytes.len())..];
+		#[cfg(not(target_os = "linux"))]
+		let remaining_bytes = bytes;
+		for chunk in remaining_bytes.chunks(chunk_bytes) {
 			if should_stop() {
 				return None;
 			}
@@ -973,6 +1367,10 @@ mod tests {
 				qos: false,
 				udp_state,
 				disable_gso,
+				disable_txtime: false,
+				txtime_enabled: false,
+				#[cfg(target_os = "linux")]
+				last_txtime_ns: None,
 				direct_pacing: false,
 				pacing_timer: None,
 				pacing_timer_initialized: false,
@@ -1775,5 +2173,43 @@ mod tests {
 		// Clearing peer drops the connected socket.
 		sender.sync_peer(None);
 		assert!(sender.connected.is_none());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn txtime_sendmmsg_delivers_multi_chunk_gso_and_tail_shard() {
+		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let peer = client.local_addr().unwrap();
+		let mut sender = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		sender.set_direct_pacing(true);
+		sender.sync_peer(Some(peer));
+		// Loopback uses `noqueue`, so auto-detection keeps txtime off there;
+		// explicitly enable SO_TXTIME on the connected socket to exercise the
+		// `sendmmsg` + `UDP_SEGMENT` + `SCM_TXTIME` path end-to-end.
+		let conn = &sender.connected.as_ref().unwrap().1;
+		enable_socket_txtime(conn.as_std()).unwrap();
+		sender.txtime_enabled = true;
+
+		// 17 shards at 1200 B = one 16-segment GSO chunk + one 1-segment tail chunk.
+		let mut batch = test_batch(17, 1200, 17 * 1200);
+		for (i, byte) in batch.as_bytes_mut().iter_mut().enumerate() {
+			*byte = ((i / 1200) + 1) as u8;
+		}
+		let pacing = test_pacing(100_000_000);
+		let stats = sender.send_batch(&mut batch, peer, Some(pacing)).await;
+		assert_eq!(stats.gso_sends, 2);
+		assert_eq!(stats.outcome.submitted_datagrams, 17);
+		assert_eq!(stats.outcome.failed_datagrams, 0);
+		assert!(sender.last_txtime_ns.is_some());
+
+		let mut buf = [0u8; 2048];
+		for expected_tag in 1u8..=17 {
+			let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(len, 1200);
+			assert!(buf[..len].iter().all(|&b| b == expected_tag));
+		}
 	}
 }

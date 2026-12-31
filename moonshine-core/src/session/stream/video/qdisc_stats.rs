@@ -20,6 +20,8 @@ const NLM_F_DUMP: u16 = 0x300;
 
 /// `TC_H_ROOT`: the egress root of a device (excludes ingress/clsact).
 const TC_H_ROOT: u32 = 0xFFFF_FFFF;
+/// `TC_H_INGRESS`: ingress / clsact parent handle (not an egress queue).
+const TC_H_INGRESS: u32 = 0xFFFF_FFF1;
 const TCA_KIND: u16 = 1;
 const TCA_STATS: u16 = 3;
 const TCA_STATS2: u16 = 7;
@@ -50,6 +52,92 @@ pub(super) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
 			Parsed::More => {},
 		}
 	}
+}
+
+/// Whether the egress qdisc tree of `ifindex` honors `SO_TXTIME` with
+/// `CLOCK_MONOTONIC` (`fq` at root, or `mq`/`mqprio` with `fq` on every child
+/// TX queue). Non-EDT qdiscs such as `pfifo_fast`, `fq_codel`, and `noqueue`
+/// silently ignore `skb->tstamp`, so callers must keep userspace pacing there.
+pub(super) fn supports_monotonic_txtime(ifindex: u32) -> io::Result<bool> {
+	let socket = NetlinkSocket::open()?;
+	socket.send_dump_request(ifindex)?;
+	let mut qdiscs = EgressQdiscs::default();
+	let mut buf = vec![0u8; 32 * 1024];
+	loop {
+		let len = socket.recv(&mut buf)?;
+		match parse_egress_qdiscs(&buf[..len], ifindex, &mut qdiscs)? {
+			Parsed::Done => return Ok(qdiscs.supports_monotonic_txtime()),
+			Parsed::More => {},
+		}
+	}
+}
+
+#[derive(Default)]
+struct EgressQdiscs {
+	root_kind: Option<String>,
+	child_kinds: Vec<String>,
+}
+
+impl EgressQdiscs {
+	fn supports_monotonic_txtime(&self) -> bool {
+		match self.root_kind.as_deref() {
+			Some("fq") => true,
+			Some("mq" | "mqprio") => !self.child_kinds.is_empty() && self.child_kinds.iter().all(|kind| kind == "fq"),
+			_ => false,
+		}
+	}
+}
+
+fn parse_egress_qdiscs(mut buf: &[u8], ifindex: u32, qdiscs: &mut EgressQdiscs) -> io::Result<Parsed> {
+	while buf.len() >= NETLINK_HEADER_BYTES {
+		let len = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+		let kind = u16::from_ne_bytes(buf[4..6].try_into().unwrap());
+		if len < NETLINK_HEADER_BYTES || len > buf.len() {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated netlink message"));
+		}
+		let payload = &buf[NETLINK_HEADER_BYTES..len];
+		match kind {
+			NLMSG_DONE => return Ok(Parsed::Done),
+			NLMSG_ERROR => {
+				let errno = payload
+					.get(0..4)
+					.map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+					.unwrap_or(0);
+				if errno == 0 {
+					return Ok(Parsed::Done);
+				}
+				return Err(io::Error::from_raw_os_error(-errno));
+			},
+			RTM_NEWQDISC => {
+				if let Some((parent, qdisc_kind)) = parse_qdisc_kind(payload, ifindex) {
+					if parent == TC_H_ROOT {
+						qdiscs.root_kind = Some(qdisc_kind);
+					} else if parent != TC_H_INGRESS && parent != 0 {
+						qdiscs.child_kinds.push(qdisc_kind);
+					}
+				}
+			},
+			_ => {},
+		}
+		buf = &buf[align4(len).min(buf.len())..];
+	}
+	Ok(Parsed::More)
+}
+
+fn parse_qdisc_kind(payload: &[u8], ifindex: u32) -> Option<(u32, String)> {
+	let tcmsg = payload.get(..TCMSG_BYTES)?;
+	let index = i32::from_ne_bytes(tcmsg[4..8].try_into().unwrap());
+	let parent = u32::from_ne_bytes(tcmsg[12..16].try_into().unwrap());
+	if u32::try_from(index).ok()? != ifindex {
+		return None;
+	}
+	for (attr, value) in attributes(&payload[TCMSG_BYTES..]) {
+		if attr == TCA_KIND {
+			let kind = String::from_utf8_lossy(value.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+			return Some((parent, kind));
+		}
+	}
+	None
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -309,5 +397,38 @@ mod tests {
 	fn reads_the_loopback_root_qdisc() {
 		// Unprivileged dumps work; loopback (index 1) always exists.
 		root_qdisc(1).expect("qdisc dump");
+		assert!(!supports_monotonic_txtime(1).expect("loopback txtime check"));
+	}
+
+	#[test]
+	fn detects_monotonic_txtime_on_fq_and_mq_fq_only() {
+		let mut fq_buf = qdisc_message(2, TC_H_ROOT, "fq", Some(0), 0);
+		fq_buf.extend(message(NLMSG_DONE, &[0; 4]));
+		let mut qdiscs = EgressQdiscs::default();
+		assert_eq!(parse_egress_qdiscs(&fq_buf, 2, &mut qdiscs).unwrap(), Parsed::Done);
+		assert!(qdiscs.supports_monotonic_txtime());
+
+		let mut mq_fq = qdisc_message(2, TC_H_ROOT, "mq", Some(0), 0);
+		mq_fq.extend(qdisc_message(2, 0x0001_0001, "fq", Some(0), 0));
+		mq_fq.extend(qdisc_message(2, 0x0001_0002, "fq", Some(0), 0));
+		mq_fq.extend(qdisc_message(2, TC_H_INGRESS, "clsact", Some(0), 0));
+		mq_fq.extend(message(NLMSG_DONE, &[0; 4]));
+		let mut qdiscs = EgressQdiscs::default();
+		parse_egress_qdiscs(&mq_fq, 2, &mut qdiscs).unwrap();
+		assert!(qdiscs.supports_monotonic_txtime());
+
+		let mut mq_pfifo = qdisc_message(2, TC_H_ROOT, "mq", Some(0), 0);
+		mq_pfifo.extend(qdisc_message(2, 0x0001_0001, "fq", Some(0), 0));
+		mq_pfifo.extend(qdisc_message(2, 0x0001_0002, "pfifo_fast", Some(0), 0));
+		mq_pfifo.extend(message(NLMSG_DONE, &[0; 4]));
+		let mut qdiscs = EgressQdiscs::default();
+		parse_egress_qdiscs(&mq_pfifo, 2, &mut qdiscs).unwrap();
+		assert!(!qdiscs.supports_monotonic_txtime());
+
+		let mut codel = qdisc_message(2, TC_H_ROOT, "fq_codel", Some(0), 0);
+		codel.extend(message(NLMSG_DONE, &[0; 4]));
+		let mut qdiscs = EgressQdiscs::default();
+		parse_egress_qdiscs(&codel, 2, &mut qdiscs).unwrap();
+		assert!(!qdiscs.supports_monotonic_txtime());
 	}
 }
