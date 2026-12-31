@@ -36,6 +36,7 @@ fi
 cmake -S "${src}" -B "${workdir}/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${prefix}" \
+  -DCMAKE_INSTALL_LIBDIR=lib \
   -DPYROWAVE_DEVEL=OFF \
   -DPYROWAVE_UTILS=OFF \
   -DBUILD_TESTING=OFF
