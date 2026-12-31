@@ -997,6 +997,7 @@ static bool wrap_view(Device *device, const pyrowave_image_view &view, ImageHand
 	image_info.type = VK_IMAGE_TYPE_2D;
 	image_info.domain = ImageDomain::Physical;
 	image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	image_info.misc = IMAGE_MISC_NO_DEFAULT_VIEWS_BIT;
 	image_info.width = view.width;
 	image_info.height = view.height;
 	image_info.format = view.image_format;
