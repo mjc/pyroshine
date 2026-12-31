@@ -3,10 +3,14 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    { self, nixpkgs, rust-overlay }:
     let
       inherit (nixpkgs) lib;
       systems = [
@@ -14,16 +18,24 @@
         "aarch64-linux"
       ];
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      rustToolchain = pkgs:
+        (pkgs.extend rust-overlay.overlays.default).rust-bin.stable."1.101.0".default;
+      moonshinePackage = pkgs: pkgs.callPackage ./nix/package.nix {
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain pkgs;
+          rustc = rustToolchain pkgs;
+        };
+      };
     in
     {
       # For consumers who want `pkgs.moonshine` available everywhere
       # (e.g. added next to a host in a NixOS flake's nixpkgs.overlays).
       overlays.default = final: _prev: {
-        moonshine = final.callPackage ./nix/package.nix { };
+        moonshine = moonshinePackage final;
       };
 
       packages = forAllSystems (pkgs: rec {
-        moonshine = pkgs.callPackage ./nix/package.nix { };
+        moonshine = moonshinePackage pkgs;
         default = moonshine;
       });
 
@@ -37,7 +49,7 @@
           { pkgs, lib, ... }:
           {
             imports = [ ./nix/module.nix ];
-            services.moonshine.package = lib.mkDefault (pkgs.callPackage ./nix/package.nix { });
+            services.moonshine.package = lib.mkDefault (moonshinePackage pkgs);
           };
         default = self.nixosModules.moonshine;
       };
@@ -45,10 +57,7 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.moonshine ];
-          packages = with pkgs; [
-            rustfmt
-            clippy
-          ];
+          packages = [ ((rustToolchain pkgs).override { extensions = [ "rustfmt" "clippy" ]; }) ];
         };
       });
     };

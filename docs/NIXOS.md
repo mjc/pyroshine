@@ -158,7 +158,8 @@ nix develop
 cargo build
 ```
 
-The dev shell supplies build dependencies, clippy and rustfmt. Rust dependencies
+The Nix package and dev shell use the pinned Rust 1.101.0 toolchain. The dev
+shell also supplies build dependencies, clippy and rustfmt. Rust dependencies
 come from `Cargo.lock`; maintainers must also check Git hashes in
 [package.nix](../nix/package.nix) and PyroWave pins in
 [pyrowave.nix](../nix/pyrowave.nix). See the
