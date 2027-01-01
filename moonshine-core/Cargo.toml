@@ -53,7 +53,7 @@ serde_json = "1.0.154"
 sha2 = "0.11.1"
 shellexpand = "3.1.2"
 shlex = "2.0.1"
-smithay = { git = "https://github.com/mjc/smithay", rev = "ff132f1a8f50229e39e31dcdfdf46204f0d4e199", default-features = false, features = [
+smithay = { git = "https://github.com/mjc/smithay", rev = "a12ebf0cbe0af9647c802be359524a831a98ad71", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_egl",
