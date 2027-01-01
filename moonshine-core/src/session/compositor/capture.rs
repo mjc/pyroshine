@@ -1,7 +1,5 @@
 //! Capture lifecycle and complete-scene eligibility, independent of input focus.
 use super::CaptureMode;
-use std::collections::HashMap;
-use std::hash::Hash;
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
@@ -14,9 +12,9 @@ pub(super) struct CaptureTick {
 }
 
 #[cfg(test)]
-pub(super) fn prepare_capture<K: Eq + Hash, B>(
+pub(super) fn prepare_capture<K: Eq, B>(
 	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
-	indices: &mut HashMap<K, usize>,
+	indices: &mut Vec<(K, usize)>,
 	screen_dirty: bool,
 	capture_age: Duration,
 	flush_releases: impl FnOnce(),
@@ -29,9 +27,9 @@ pub(super) fn prepare_capture<K: Eq + Hash, B>(
 /// screen gate, recycling released `Arc<AtomicBool>` flags whose encoder
 /// reference has already been dropped so direct scanout avoids per-frame
 /// `Arc` heap allocations.
-pub(super) fn prepare_capture_recycling<K: Eq + Hash, B>(
+pub(super) fn prepare_capture_recycling<K: Eq, B>(
 	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
-	indices: &mut HashMap<K, usize>,
+	indices: &mut Vec<(K, usize)>,
 	recycle_pool: &mut Vec<Arc<AtomicBool>>,
 	recycle_cap: usize,
 	screen_dirty: bool,
@@ -43,7 +41,9 @@ pub(super) fn prepare_capture_recycling<K: Eq + Hash, B>(
 	while i < held.len() {
 		if held[i].0.load(Ordering::Acquire) {
 			let (consumed, buffer_id, _buffer) = held.swap_remove(i);
-			indices.remove(&buffer_id);
+			if let Some(pos) = indices.iter().position(|(k, _)| *k == buffer_id) {
+				indices.swap_remove(pos);
+			}
 			// Only recycle when we hold the sole remaining reference (both the
 			// encoder's ExportedFrame and any paired overlay hold are gone).
 			if recycle_pool.len() < recycle_cap && Arc::strong_count(&consumed) == 1 {
@@ -379,7 +379,7 @@ mod tests {
 			.enumerate()
 			.map(|(id, flag)| (flag.clone(), id, BufferHold(released.clone())))
 			.collect();
-		let mut indices: HashMap<_, _> = (0..3).map(|id| (id, id)).collect();
+		let mut indices: Vec<(usize, usize)> = (0..3).map(|id| (id, id)).collect();
 		// The game has no free image and cannot dirty the screen. Completion
 		// occurs asynchronously after capture; no wall-clock wait is needed.
 		for (id, flag) in flags.iter().enumerate() {
@@ -391,7 +391,7 @@ mod tests {
 			assert!(!tick.render);
 			assert_eq!(tick.released, 1);
 			assert_eq!(held.len(), 2 - id);
-			assert!(!indices.contains_key(&id));
+			assert!(!indices.iter().any(|(k, _)| *k == id));
 			assert_eq!(indices.len(), held.len());
 		}
 		assert_eq!(released.get(), 3);
@@ -402,7 +402,7 @@ mod tests {
 		let released = Rc::new(Cell::new(0));
 		let flag = Arc::new(AtomicBool::new(false));
 		let mut held = vec![(flag.clone(), 0, BufferHold(released.clone()))];
-		let mut indices = HashMap::from([(0, 0)]);
+		let mut indices = vec![(0, 0)];
 		for _ in 0..10_000 {
 			let tick = prepare_capture(&mut held, &mut indices, false, Duration::from_millis(7), || {
 				panic!("unconsumed buffers must not be released or flushed");
@@ -422,7 +422,7 @@ mod tests {
 		let external_ref = shared_flag.clone();
 		let unique_ptr = Arc::as_ptr(&unique_flag);
 		let mut held = vec![(unique_flag, 0usize, ()), (shared_flag, 1usize, ())];
-		let mut indices = HashMap::from([(0, 0), (1, 1)]);
+		let mut indices = vec![(0, 0), (1, 1)];
 		let mut pool = Vec::new();
 		let tick = prepare_capture_recycling(&mut held, &mut indices, &mut pool, 4, false, Duration::ZERO, || {});
 		assert_eq!(tick.released, 2);
@@ -439,7 +439,7 @@ mod tests {
 		for (dirty, age) in [(true, Duration::ZERO), (false, Duration::from_secs(1))] {
 			let released = Rc::new(Cell::new(0));
 			let mut held = vec![(Arc::new(AtomicBool::new(true)), 0, BufferHold(released.clone()))];
-			let mut indices = HashMap::from([(0, 0)]);
+			let mut indices = vec![(0, 0)];
 			let flushed = Cell::new(false);
 			let tick = prepare_capture(&mut held, &mut indices, dirty, age, || flushed.set(true));
 			assert!(tick.render);

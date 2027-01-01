@@ -754,8 +754,10 @@ pub(crate) struct MoonshineCompositor {
 	/// vkd3d-proton); fd-keying produces fresh indices each frame and
 	/// effectively bypasses the cache. Indices start at `BUFFER_POOL_SIZE`
 	/// to avoid collisions with the GBM pool.
-	scanout_buffer_map:
-		std::collections::HashMap<smithay::reexports::wayland_server::backend::ObjectId, usize>,
+	/// Maps active client `wl_buffer` ObjectIds to stable encoder buffer indices.
+	/// Only in-flight scanout holds (typically 0–2 entries) are tracked, so a
+	/// small linear `Vec` avoids per-frame SipHash work on `ObjectId`.
+	scanout_buffer_map: Vec<(smithay::reexports::wayland_server::backend::ObjectId, usize)>,
 	/// Next available scanout buffer index.
 	scanout_next_index: usize,
 	/// Last logged direct-scanout buffer parameters (fourcc, modifier,
@@ -1252,7 +1254,7 @@ impl MoonshineCompositor {
 				transient_children: std::collections::HashMap::new(),
 				held_scanout_buffers: Vec::new(),
 				consumed_flag_pool: Vec::new(),
-				scanout_buffer_map: std::collections::HashMap::new(),
+				scanout_buffer_map: Vec::new(),
 				scanout_next_index: BUFFER_POOL_SIZE,
 				last_scanout_buffer_desc: None,
 				encoder_scaling_fit: Arc::new(AtomicBool::new(false)),
@@ -1394,7 +1396,17 @@ impl MoonshineCompositor {
 		known_surface: Option<&WlSurface>,
 		fit: Option<&smithay::desktop::Window>,
 	) -> (Option<SceneTransform>, Option<(i32, i32)>) {
-		if self.window_metadata.get(window).is_none_or(|m| m.is_useless()) {
+		self.window_output_scale_with_meta(window, self.window_metadata.get(window), known_surface, fit)
+	}
+
+	fn window_output_scale_with_meta(
+		&self,
+		window: &smithay::desktop::Window,
+		metadata: Option<&super::focus::WindowMetadata>,
+		known_surface: Option<&WlSurface>,
+		fit: Option<&smithay::desktop::Window>,
+	) -> (Option<SceneTransform>, Option<(i32, i32)>) {
+		if metadata.is_none_or(|m| m.is_useless()) {
 			return (None, None);
 		}
 		let out = self.output_rect();
@@ -1589,11 +1601,24 @@ impl MoonshineCompositor {
 
 	/// The game window a direct export reads: the topmost visible window,
 	/// skipping a Steam notification the encoder composites itself.
-	fn direct_source_window(&self, skip_notification: bool) -> Option<&smithay::desktop::Window> {
+	fn direct_source_window_with_focused(
+		&self,
+		skip_notification: bool,
+		focused: Option<&smithay::desktop::Window>,
+		focused_meta: Option<&super::focus::WindowMetadata>,
+	) -> Option<&smithay::desktop::Window> {
 		let skipped = self.notification_window.as_ref().filter(|_| skip_notification);
-		self.space
-			.elements()
-			.rfind(|w| Some(*w) != skipped && self.window_metadata.get(*w).is_none_or(|m| m.opacity != 0))
+		self.space.elements().rfind(|w| {
+			if Some(*w) == skipped {
+				return false;
+			}
+			let meta = if focused == Some(*w) {
+				focused_meta
+			} else {
+				self.window_metadata.get(*w)
+			};
+			meta.is_none_or(|m| m.opacity != 0)
+		})
 	}
 
 	/// Eligibility of everything except (optionally) the cursor and a Steam
@@ -1625,10 +1650,13 @@ impl MoonshineCompositor {
 		if let Some(reason) = base_extras.rejection(self.capture_mode) {
 			return Err(reason);
 		}
-		let focused_surface = self.focused_window.as_ref().and_then(|w| w.wl_surface());
-		let (output_scale, focused_source_size) = match self.focused_window.as_ref() {
-			Some(focused) => self.window_output_scale_with_surface(
+		let focused_window = self.focused_window.as_ref();
+		let focused_meta = focused_window.and_then(|w| self.window_metadata.get(w));
+		let focused_surface = focused_window.and_then(|w| w.wl_surface());
+		let (output_scale, focused_source_size) = match focused_window {
+			Some(focused) => self.window_output_scale_with_meta(
 				focused,
+				focused_meta,
 				focused_surface.as_deref(),
 				self.override_window.as_ref(),
 			),
@@ -1659,7 +1687,7 @@ impl MoonshineCompositor {
 		if let Some(reason) = extras.rejection(self.capture_mode) {
 			return Err(reason);
 		}
-		let Some(window) = self.direct_source_window(!notification) else {
+		let Some(window) = self.direct_source_window_with_focused(!notification, focused_window, focused_meta) else {
 			return Err(DirectReject::NoSurface);
 		};
 		if self
@@ -1669,7 +1697,13 @@ impl MoonshineCompositor {
 		{
 			return Err(DirectReject::OutputOrigin);
 		}
-		if self.window_metadata.get(window).is_some_and(|m| m.opacity != 255) {
+		let is_focused_window = focused_window == Some(window);
+		let window_meta = if is_focused_window {
+			focused_meta
+		} else {
+			self.window_metadata.get(window)
+		};
+		if window_meta.is_some_and(|m| m.opacity != 255) {
 			return Err(DirectReject::NotOpaque);
 		}
 		let output = self.output_rect().size;
@@ -1683,7 +1717,6 @@ impl MoonshineCompositor {
 				self.upscale_scaler,
 				super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
 			);
-		let is_focused_window = self.focused_window.as_ref() == Some(window);
 		let expected_size = if output_scale.is_some() {
 			if !is_focused_window || surface_origin(&self.space, window) != Point::from((0, 0)) {
 				return Err(DirectReject::Scaling);
@@ -3295,11 +3328,15 @@ impl MoonshineCompositor {
 		// by the wl_buffer's ObjectId (stable across re-attaches of the same
 		// buffer regardless of how the protocol handles fd duplication).
 		let buffer_id = buffer.id();
-		let buffer_index = *self.scanout_buffer_map.entry(buffer_id.clone()).or_insert_with(|| {
-			let idx = self.scanout_next_index;
-			self.scanout_next_index += 1;
-			idx
-		});
+		let buffer_index = match self.scanout_buffer_map.iter().find(|(id, _)| *id == buffer_id) {
+			Some(&(_, idx)) => idx,
+			None => {
+				let idx = self.scanout_next_index;
+				self.scanout_next_index += 1;
+				self.scanout_buffer_map.push((buffer_id.clone(), idx));
+				idx
+			},
+		};
 
 		let consumed = self
 			.consumed_flag_pool
