@@ -42,6 +42,7 @@ stdenv.mkDerivation {
     "granite-sdr-reference-white-203.patch"
     "granite-cache-format-properties.patch"
     "granite-disable-bda-for-video.patch"
+    "granite-skip-graphics-state-clear-for-compute-cmd.patch"
   ];
 
   nativeBuildInputs = [
