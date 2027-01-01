@@ -119,6 +119,7 @@ impl TransportWindow {
 /// covers all traffic on the interface, so the warning names the queue
 /// without claiming every drop was video. One netlink dump per [`INTERVAL`].
 pub(super) struct EgressQueueDrops {
+	qdisc_reader: super::qdisc_stats::RootQdiscReader,
 	checked: Instant,
 	peer: Option<std::net::IpAddr>,
 	interface: Option<(String, u32)>,
@@ -131,6 +132,7 @@ impl EgressQueueDrops {
 
 	pub fn new() -> Self {
 		Self {
+			qdisc_reader: super::qdisc_stats::RootQdiscReader::new(),
 			checked: Instant::now(),
 			peer: None,
 			interface: None,
@@ -174,7 +176,7 @@ impl EgressQueueDrops {
 			let interface = self.interface.as_ref().map_or("", |(name, _)| name.as_str());
 			tracing::warn!(
 				interface,
-				qdisc = kind,
+				qdisc = kind.as_str(),
 				dropped_packets = dropped,
 				usable_link_bps,
 				"The host's network queue dropped outgoing packets while video streamed (all traffic on the \
@@ -187,9 +189,9 @@ impl EgressQueueDrops {
 
 	/// Root qdisc kind and drop counter; `None` when the route has no
 	/// interface or the dump fails (logged once per interface at debug).
-	fn read(&mut self) -> Option<(String, u32)> {
+	fn read(&mut self) -> Option<(super::qdisc_stats::QdiscKind, u32)> {
 		let (name, index) = self.interface.as_ref()?;
-		match super::qdisc_stats::root_qdisc(*index) {
+		match self.qdisc_reader.read(*index) {
 			Ok(qdisc) => qdisc.map(|qdisc| (qdisc.kind, qdisc.drops)),
 			Err(error) => {
 				tracing::debug!(%error, interface = name, "Cannot read the egress qdisc statistics");

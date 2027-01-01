@@ -34,24 +34,77 @@ const GNET_QUEUE_DROPS_OFFSET: usize = 8;
 /// Root egress qdisc statistics of one interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RootQdisc {
-	pub kind: String,
+	pub kind: QdiscKind,
 	/// Kernel counter; 32 bits, so callers diff it with `wrapping_sub`.
 	pub drops: u32,
 }
 
-/// Dump the qdiscs of `ifindex` and return its root egress qdisc.
-pub(super) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
-	let socket = NetlinkSocket::open()?;
-	socket.send_dump_request(ifindex)?;
-	let mut root = None;
-	let mut buf = vec![0u8; 32 * 1024];
-	loop {
-		let len = socket.recv(&mut buf)?;
-		match parse_messages(&buf[..len], ifindex, &mut root)? {
-			Parsed::Done => return Ok(root),
-			Parsed::More => {},
+/// A kernel qdisc name, copied into fixed storage to keep periodic reads
+/// allocation-free. Linux interface and qdisc names fit in this bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QdiscKind {
+	bytes: [u8; 16],
+	len: u8,
+}
+
+impl QdiscKind {
+	fn from_bytes(bytes: &[u8]) -> Self {
+		let len = bytes.len().min(16);
+		let mut storage = [0; 16];
+		storage[..len].copy_from_slice(&bytes[..len]);
+		Self {
+			bytes: storage,
+			len: len as u8,
 		}
 	}
+
+	pub(super) fn as_str(&self) -> &str {
+		std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("unknown")
+	}
+}
+
+/// Reusable storage for periodic qdisc dumps. A failed dump discards its
+/// socket so the next poll opens a clean netlink endpoint.
+pub(super) struct RootQdiscReader {
+	socket: Option<NetlinkSocket>,
+	buffer: [u8; 32 * 1024],
+}
+
+impl RootQdiscReader {
+	pub(super) fn new() -> Self {
+		Self {
+			socket: None,
+			buffer: [0; 32 * 1024],
+		}
+	}
+
+	pub(super) fn read(&mut self, ifindex: u32) -> io::Result<Option<RootQdisc>> {
+		if self.socket.is_none() {
+			self.socket = Some(NetlinkSocket::open()?);
+		}
+		let result = (|| {
+			let socket = self.socket.as_ref().expect("socket initialized above");
+			socket.send_dump_request(ifindex)?;
+			let mut root = None;
+			loop {
+				let len = socket.recv(&mut self.buffer)?;
+				match parse_messages(&self.buffer[..len], ifindex, &mut root)? {
+					Parsed::Done => return Ok(root),
+					Parsed::More => {},
+				}
+			}
+		})();
+		if result.is_err() {
+			self.socket = None;
+		}
+		result
+	}
+}
+
+/// Dump the qdiscs of `ifindex` and return its root egress qdisc.
+#[cfg(test)]
+pub(super) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
+	RootQdiscReader::new().read(ifindex)
 }
 
 /// Whether the egress qdisc tree of `ifindex` honors `SO_TXTIME` with
@@ -187,13 +240,13 @@ fn parse_qdisc(payload: &[u8], ifindex: u32) -> Option<RootQdisc> {
 	if u32::try_from(index).ok()? != ifindex || parent != TC_H_ROOT {
 		return None;
 	}
-	let mut kind = String::new();
+	let mut kind = QdiscKind::from_bytes(&[]);
 	let mut legacy_drops = None;
 	let mut queue_drops = None;
 	for (attr, value) in attributes(&payload[TCMSG_BYTES..]) {
 		match attr {
 			TCA_KIND => {
-				kind = String::from_utf8_lossy(value.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+				kind = QdiscKind::from_bytes(value.split(|b| *b == 0).next().unwrap_or_default());
 			},
 			TCA_STATS => legacy_drops = read_u32(value, TC_STATS_DROPS_OFFSET),
 			TCA_STATS2 => {
@@ -359,13 +412,9 @@ mod tests {
 		buf.extend(qdisc_message(6, 0xFFFF_FFF1, "ingress", Some(5), 5));
 		let mut root = None;
 		assert_eq!(parse_messages(&buf, 6, &mut root).unwrap(), Parsed::More);
-		assert_eq!(
-			root,
-			Some(RootQdisc {
-				kind: "mq".into(),
-				drops: 311_573
-			})
-		);
+		let root_qdisc = root.as_ref().unwrap();
+		assert_eq!(root_qdisc.kind.as_str(), "mq");
+		assert_eq!(root_qdisc.drops, 311_573);
 		assert_eq!(
 			parse_messages(&message(NLMSG_DONE, &[0; 4]), 6, &mut root).unwrap(),
 			Parsed::Done
@@ -398,6 +447,17 @@ mod tests {
 		// Unprivileged dumps work; loopback (index 1) always exists.
 		root_qdisc(1).expect("qdisc dump");
 		assert!(!supports_monotonic_txtime(1).expect("loopback txtime check"));
+	}
+
+	#[test]
+	fn reader_reuses_its_netlink_socket_and_receive_buffer() {
+		let mut reader = RootQdiscReader::new();
+		reader.read(1).expect("first qdisc dump");
+		let socket_fd = reader.socket.as_ref().unwrap().raw();
+		let buffer = reader.buffer.as_ptr();
+		reader.read(1).expect("second qdisc dump");
+		assert_eq!(reader.socket.as_ref().unwrap().raw(), socket_fd);
+		assert_eq!(reader.buffer.as_ptr(), buffer);
 	}
 
 	#[test]
