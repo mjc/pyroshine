@@ -3,6 +3,7 @@
 //! Every type is a sanitized view built from daemon state. Timestamps are Unix
 //! milliseconds; durations carry their unit in the field name.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -616,9 +617,9 @@ pub struct NetworkStats {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuStats {
 	/// Kernel driver, for example `amdgpu`, `i915`, `xe` or `nvidia`.
-	pub driver: String,
+	pub driver: Cow<'static, str>,
 	/// Where the readings come from: `sysfs` (kernel interfaces) or `nvml`.
-	pub source: String,
+	pub source: Cow<'static, str>,
 	/// Share of the window the GPU's graphics/compute engines were busy, in percent.
 	pub busy_percent: Option<f64>,
 	/// Share of the window the video encode engine was busy, in percent.
@@ -643,7 +644,7 @@ pub struct GpuStats {
 pub struct GpuProcessStats {
 	/// `application` (the launched application's unit) or `pyroshine`
 	/// (capture, composition, color conversion and encoding).
-	pub role: String,
+	pub role: Cow<'static, str>,
 	pub label: String,
 	/// Busy share per engine, busiest first. An engine shared by several
 	/// queues can exceed 100 %.
@@ -655,10 +656,10 @@ pub struct GpuProcessStats {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuEngineStats {
 	/// The driver's engine name, for example `gfx`, `enc` or `render`.
-	pub engine: String,
+	pub engine: Cow<'static, str>,
 	/// `graphics`, `compute`, `video_encode`, `video_decode`, `video`
 	/// (shared encode/decode engine), `copy` or `other`.
-	pub class: String,
+	pub class: Cow<'static, str>,
 	pub busy_percent: f64,
 }
 
@@ -685,7 +686,7 @@ pub struct CaptureStats {
 	/// `vrr` when frames were captured as the application presented them
 	/// (the client requested VRR presentation), `fixed` when captured on the
 	/// stream's refresh clock, `mixed` when the pacing changed in the window.
-	pub pacing: String,
+	pub pacing: Cow<'static, str>,
 	/// New frames per second of content time; zero when the content was static.
 	pub source_fps: f64,
 	/// Content-time interval between consecutive new frames, in microseconds.
@@ -715,7 +716,7 @@ pub struct CaptureStats {
 pub struct CapturePathStats {
 	/// `direct`, `direct_late`, `composited` or `mixed`: the path of every
 	/// frame in the window, or `mixed`.
-	pub current: String,
+	pub current: Cow<'static, str>,
 	/// The application's buffer, exported unchanged.
 	pub direct_frames: u64,
 	/// Direct export with the cursor or a Steam notification drawn by the
@@ -730,8 +731,8 @@ pub struct CapturePathStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositionReason {
 	/// Stable identifier, for example `scaling` or `steam_overlay`.
-	pub id: String,
-	pub label: String,
+	pub id: Cow<'static, str>,
+	pub label: Cow<'static, str>,
 	pub hint: Option<String>,
 	pub frames: u64,
 }
@@ -739,8 +740,8 @@ pub struct CompositionReason {
 /// Timing of one pipeline stage over the window, in microseconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageStats {
-	pub id: String,
-	pub label: String,
+	pub id: Cow<'static, str>,
+	pub label: Cow<'static, str>,
 	pub avg_us: f64,
 	pub p50_us: f64,
 	pub p95_us: f64,
@@ -1075,7 +1076,7 @@ pub struct TimelinePoint {
 	pub wire_bitrate_bps: f64,
 	/// Average time per pipeline stage in microseconds, by stage id
 	/// (including `total`).
-	pub stage_avg_us: BTreeMap<String, f64>,
+	pub stage_avg_us: BTreeMap<Cow<'static, str>, f64>,
 	/// The worst window's 95th percentile and slowest frame of the total
 	/// pipeline time.
 	pub latency_p95_us: f64,

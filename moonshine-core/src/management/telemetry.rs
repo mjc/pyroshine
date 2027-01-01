@@ -13,6 +13,8 @@
 //! together with one reading of the capture GPU ([`GpuProbe`]) taken on a
 //! blocking thread.
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::dto::{
@@ -33,6 +35,9 @@ use crate::session::stream::video::FrameStats;
 pub(crate) const DRAIN_PERIOD: Duration = Duration::from_millis(250);
 /// Length of one published summary.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
+/// Sample the capture GPU every N windows when no UI or D-Bus subscriber is
+/// watching live telemetry. Observed streams sample every window (1 s).
+pub(crate) const IDLE_GPU_SAMPLE_STRIDE: u32 = 5;
 /// A frame time differing from the previous one by more than this is uneven.
 const UNEVEN_STEP_US: f64 = 2_000.0;
 
@@ -242,7 +247,7 @@ impl StatsWindow {
 		self.intervals.sort_unstable_by(f64::total_cmp);
 		self.content_ages.sort_unstable_by(f64::total_cmp);
 		let stats = CaptureStats {
-			pacing: pacing.into(),
+			pacing: Cow::Borrowed(pacing),
 			source_fps: if total > 0.0 {
 				self.intervals.len() as f64 * 1e6 / total
 			} else {
@@ -279,15 +284,15 @@ impl StatsWindow {
 			.iter()
 			.filter(|reason| self.composition_reasons[**reason as usize] != 0)
 			.map(|reason| CompositionReason {
-				id: reason.id().into(),
-				label: reason.label().into(),
+				id: Cow::Borrowed(reason.id()),
+				label: Cow::Borrowed(reason.label()),
 				hint: reason.hint().map(Into::into),
 				frames: self.composition_reasons[*reason as usize],
 			})
 			.collect();
 		composition_reasons.sort_by_key(|reason| std::cmp::Reverse(reason.frames));
 		CapturePathStats {
-			current: current.into(),
+			current: Cow::Borrowed(current),
 			direct_frames: direct,
 			direct_late_frames: late,
 			composited_frames: composited,
@@ -357,8 +362,8 @@ impl StatsWindow {
 				samples.sort_unstable_by(f64::total_cmp);
 				let percentile = |p: f64| samples[((samples.len() - 1) as f64 * p).round() as usize];
 				let stats = StageStats {
-					id: stage.id.into(),
-					label: stage.label.into(),
+					id: Cow::Borrowed(stage.id),
+					label: Cow::Borrowed(stage.label),
 					avg_us: samples.iter().sum::<f64>() / samples.len() as f64,
 					p50_us: percentile(0.5),
 					p95_us: percentile(0.95),
@@ -451,15 +456,15 @@ impl GpuProbe {
 		// The sandbox's processes run below Pyroshine's own (in its cgroup, or a delegated one
 		// below it), so they are taken out of Pyroshine's group.
 		let application = crate::session::application::application_pids();
+		let mut own = gpu_sensors::own_processes();
+		own.retain(|pid| application.binary_search(pid).is_err());
 		if !application.is_empty() {
 			groups.push(ProcessGroup {
 				role: "application",
 				label: self.application_label.clone(),
-				pids: application.clone(),
+				pids: application,
 			});
 		}
-		let mut own = gpu_sensors::own_processes();
-		own.retain(|pid| application.binary_search(pid).is_err());
 		groups.push(ProcessGroup {
 			role: "pyroshine",
 			label: "Pyroshine".into(),
@@ -513,13 +518,15 @@ pub(crate) async fn aggregate(
 	target: StreamTarget,
 	mut gpu: Option<GpuProbe>,
 	mut active: watch::Receiver<bool>,
-	latest: &watch::Sender<Option<StreamStats>>,
-	mut publish: impl FnMut(&StreamStats),
+	latest: &watch::Sender<Option<Arc<StreamStats>>>,
+	observed: impl Fn() -> bool,
+	mut publish: impl FnMut(&Arc<StreamStats>),
 ) {
 	let mut window = StatsWindow::new(Instant::now());
 	let mut previous = counters.take();
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
 	drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	let mut idle_windows = 0u32;
 	loop {
 		tokio::select! {
 			_ = drain.tick() => {},
@@ -545,9 +552,17 @@ pub(crate) async fn aggregate(
 		// (which would make most windows 1.25 s).
 		let now = Instant::now();
 		if window.elapsed(now) + DRAIN_PERIOD / 2 >= WINDOW {
-			let gpu = sample_gpu(&mut gpu).await;
+			let sample_now = if observed() {
+				idle_windows = 0;
+				true
+			} else {
+				let due = idle_windows == 0;
+				idle_windows = (idle_windows + 1) % IDLE_GPU_SAMPLE_STRIDE;
+				due
+			};
+			let gpu = if sample_now { sample_gpu(&mut gpu).await } else { None };
 			let reading = counters.take();
-			let stats = window.finish(now, epoch, &target, gpu, reading.since(&previous));
+			let stats = Arc::new(window.finish(now, epoch, &target, gpu, reading.since(&previous)));
 			previous = reading;
 			publish(&stats);
 			latest.send_replace(Some(stats));
@@ -693,7 +708,7 @@ mod tests {
 		assert_eq!(stats.packets, 1000);
 		assert_eq!(stats.stale_frames_dropped, 100);
 
-		let ids: Vec<_> = stats.stages.iter().map(|stage| stage.id.as_str()).collect();
+		let ids: Vec<_> = stats.stages.iter().map(|stage| stage.id.as_ref()).collect();
 		assert!(!ids.contains(&"convert"), "zero stages are not performed: {ids:?}");
 		assert!(!ids.contains(&"output_queue"));
 		let encode = stats.stages.iter().find(|stage| stage.id == "encode").unwrap();
@@ -804,7 +819,18 @@ mod tests {
 		let (_active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		tokio::spawn(async move {
-			aggregate(receiver, Default::default(), 1, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(
+				receiver,
+				Default::default(),
+				1,
+				TARGET,
+				None,
+				active,
+				&latest,
+				|| true,
+				|_| {},
+			)
+			.await;
 		});
 		for _ in 0..3 {
 			let _ = sender.send(frame(1_000, 1_100, 500, false));
@@ -832,7 +858,18 @@ mod tests {
 		let (active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		let task = tokio::spawn(async move {
-			aggregate(receiver, Default::default(), 3, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(
+				receiver,
+				Default::default(),
+				3,
+				TARGET,
+				None,
+				active,
+				&latest,
+				|| true,
+				|_| {},
+			)
+			.await;
 		});
 		tokio::time::timeout(Duration::from_secs(5), latest_rx.wait_for(Option::is_some))
 			.await
@@ -892,7 +929,7 @@ mod tests {
 		let reasons: Vec<_> = path
 			.composition_reasons
 			.iter()
-			.map(|reason| (reason.id.as_str(), reason.frames))
+			.map(|reason| (reason.id.as_ref(), reason.frames))
 			.collect();
 		assert_eq!(reasons, [("scaling", 2), ("steam_overlay", 1)]);
 		assert!(path.composition_reasons[0].hint.is_some());
@@ -913,7 +950,7 @@ mod tests {
 			.unwrap()
 			.path
 			.unwrap();
-		assert_eq!((path.current.as_str(), path.direct_frames), ("direct", 1));
+		assert_eq!((path.current.as_ref(), path.direct_frames), ("direct", 1));
 		assert!(path.composition_reasons.is_empty());
 	}
 }

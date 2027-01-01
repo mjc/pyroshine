@@ -191,13 +191,16 @@ fn merge(into: &mut TimelinePoint, next: &TimelinePoint) {
 		}
 	};
 	for (id, value) in &next.stage_avg_us {
-		let merged = match into.stage_avg_us.get(id) {
-			Some(previous) if frames_a + frames_b > 0.0 => {
-				(previous * frames_a + value * frames_b) / (frames_a + frames_b)
-			},
-			_ => *value,
-		};
-		into.stage_avg_us.insert(id.clone(), round(merged, 1));
+		if let Some(previous) = into.stage_avg_us.get_mut(id) {
+			let merged = if frames_a + frames_b > 0.0 {
+				(*previous * frames_a + value * frames_b) / (frames_a + frames_b)
+			} else {
+				*value
+			};
+			*previous = round(merged, 1);
+		} else {
+			into.stage_avg_us.insert(id.clone(), round(*value, 1));
+		}
 	}
 	into.fec = match (into.fec.take(), &next.fec) {
 		(Some(a), Some(b)) => Some(FecStats {

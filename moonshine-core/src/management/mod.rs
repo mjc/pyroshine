@@ -127,10 +127,10 @@ pub(crate) struct Management {
 	/// disconnected (the configured stream timeout).
 	client_patience: Duration,
 	session: watch::Sender<SessionSnapshot>,
-	stats: watch::Sender<Option<StreamStats>>,
+	stats: watch::Sender<Option<Arc<StreamStats>>>,
 	/// Recent statistics windows, oldest first. Kept after the stream ends,
 	/// so a bundle collected afterwards still shows it.
-	stats_history: Mutex<VecDeque<StreamStats>>,
+	stats_history: Mutex<VecDeque<Arc<StreamStats>>>,
 	/// Shuts the server down for an operator restart.
 	shutdown: ShutdownManager<ShutdownReason>,
 	/// Asks the server's tray launcher to show a tray hidden from its menu.
@@ -373,7 +373,7 @@ impl Management {
 			generated_at_ms: unix_millis(SystemTime::now()),
 			server: self.server(),
 			session: self.session.borrow().clone(),
-			stats: self.stats.borrow().clone(),
+			stats: self.stats.borrow().as_deref().cloned(),
 			events: self.events(),
 			host,
 		}
@@ -396,7 +396,13 @@ impl Management {
 	async fn support_bundle(&self) -> Vec<u8> {
 		let sources = support::BundleSources {
 			report: Some(self.diagnostic_report().await),
-			stats_history: self.stats_history.lock().unwrap().iter().cloned().collect(),
+			stats_history: self
+				.stats_history
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|s| (**s).clone())
+				.collect(),
 			health: None,
 			config_path: PathBuf::from(self.server().config_path),
 			state_path: Some(self.clients.persistent_state().path().to_path_buf()),
@@ -413,12 +419,12 @@ impl Management {
 		}
 	}
 
-	fn record_stats(&self, stats: &StreamStats) {
+	fn record_stats(&self, stats: &Arc<StreamStats>) {
 		let mut history = self.stats_history.lock().unwrap();
 		if history.len() == STATS_HISTORY {
 			history.pop_front();
 		}
-		history.push_back(stats.clone());
+		history.push_back(Arc::clone(stats));
 	}
 }
 
@@ -658,11 +664,12 @@ async fn follow_stats(management: &Management) {
 				gpu,
 				active.clone(),
 				&management.stats,
+				|| management.hub.is_observed(),
 				|stats| {
 					management.record_stats(stats);
 					management.history.observe_stats(stats);
 					if management.hub.is_observed() {
-						management.hub.publish(EventKind::Stats, json(stats));
+						management.hub.publish(EventKind::Stats, json(stats.as_ref()));
 					}
 				},
 			);
@@ -976,7 +983,7 @@ pub(crate) fn health_report(report: &healthcheck::HealthReport, rechecked: bool)
 				let rest: Vec<_> = lines.collect();
 				let hint = (check.outcome != CheckOutcome::Passed && !rest.is_empty()).then(|| rest.join("\n"));
 				HealthCheck {
-					name: check.name.into(),
+					name: check.name.to_string(),
 					outcome: match check.outcome {
 						CheckOutcome::Passed => "passed",
 						CheckOutcome::Warning => "warning",
@@ -993,7 +1000,7 @@ pub(crate) fn health_report(report: &healthcheck::HealthReport, rechecked: bool)
 							.join("\n")
 					},
 					duration_ms: check.duration_ms,
-					id: Some(check_id(check.name)),
+					id: Some(check_id(check.name.as_ref())),
 					hint,
 					fatal: check.outcome == CheckOutcome::Failed,
 				}
@@ -1109,7 +1116,7 @@ mod health_report_tests {
 
 	fn check(name: &'static str, outcome: CheckOutcome, message: &str) -> CheckResult {
 		CheckResult {
-			name,
+			name: std::borrow::Cow::Borrowed(name),
 			outcome,
 			message: message.into(),
 			duration_ms: 1,
@@ -1166,7 +1173,7 @@ mod health_report_tests {
 		let config = Config::default();
 		let recheck = healthcheck::recheck_in_server(&config, Some(&previous), true);
 		assert_eq!(recheck.supported_codecs, crate::healthcheck::CODEC_H264);
-		let names: Vec<_> = recheck.checks.iter().map(|check| check.name).collect();
+		let names: Vec<_> = recheck.checks.iter().map(|check| check.name.as_ref()).collect();
 		assert_eq!(&names[..2], ["Vulkan", "Codecs"], "GPU results first, others re-run");
 		assert!(recheck.checks[0].message.contains("do not run while a session streams"));
 		let ports = recheck.checks.iter().find(|check| check.name == "Ports").unwrap();

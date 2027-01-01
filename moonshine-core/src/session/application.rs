@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
+use rustix::fs::RawDir;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use zbus::{Connection, Proxy};
@@ -462,18 +466,41 @@ fn sandbox_pids(name: &str) -> Vec<u32> {
 	let mut pids = Vec::new();
 	let mut pending = vec![init];
 	let mut seen = HashSet::new();
+	let mut path_buf = String::with_capacity(64);
+	let mut text_buf = String::with_capacity(128);
+	let mut dir_buf = [MaybeUninit::uninit(); 4096];
 	while let Some(pid) = pending.pop() {
 		if !seen.insert(pid) {
 			continue;
 		}
 		pids.push(pid);
-		let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+		path_buf.clear();
+		let _ = write!(&mut path_buf, "/proc/{pid}/task");
+		let Ok(task_dir) = std::fs::File::open(&path_buf) else {
 			continue;
 		};
-		for task in tasks.filter_map(Result::ok) {
-			if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+		let base_len = path_buf.len();
+		let mut dir = RawDir::new(&task_dir, &mut dir_buf);
+		while let Some(Ok(entry)) = dir.next() {
+			let name = entry.file_name();
+			let bytes = name.to_bytes();
+			if bytes.is_empty() || bytes[0] == b'.' {
+				continue;
+			}
+			let Ok(tid) = name.to_str() else {
+				continue;
+			};
+			path_buf.truncate(base_len);
+			path_buf.push('/');
+			path_buf.push_str(tid);
+			path_buf.push_str("/children");
+			let Ok(mut file) = std::fs::File::open(&path_buf) else {
+				continue;
+			};
+			text_buf.clear();
+			if file.read_to_string(&mut text_buf).is_ok() {
 				pending.extend(
-					children
+					text_buf
 						.split_whitespace()
 						.filter_map(|child| child.parse::<u32>().ok()),
 				);

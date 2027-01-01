@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Wed, 30 Dec 2026 22:35:00 -0700
+Subject: [PATCH] Skip unused default VkImageView creation in wrap_view
+
+Every caller of wrap_view() immediately creates an explicit ImageView with
+the exact plane format, swizzle, aspect, mip level, and layer, and never
+accesses wrapped_image->get_view(). Setting IMAGE_MISC_NO_DEFAULT_VIEWS_BIT
+avoids an unnecessary vkCreateImageView + vkDestroyImageView pair on every
+encoded frame.
+---
+ pyrowave_c.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index a6f1e45..b5c8d20 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -997,6 +997,7 @@ static bool wrap_view(Device *device, const pyrowave_image_view &view, ImageHand
+ 	image_info.type = VK_IMAGE_TYPE_2D;
+ 	image_info.domain = ImageDomain::Physical;
+ 	image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++	image_info.misc = IMAGE_MISC_NO_DEFAULT_VIEWS_BIT;
+ 	image_info.width = view.width;
+ 	image_info.height = view.height;
+ 	image_info.format = view.image_format;
+-- 
+2.56.1

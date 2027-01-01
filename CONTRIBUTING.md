@@ -19,7 +19,7 @@ build dependencies. On Debian/Ubuntu, the CI dependency set is:
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   build-essential clang cmake dbus libclang-dev \
-  libdrm-dev libgbm-dev libopus-dev libwayland-dev \
+  libdrm-dev libgbm-dev libwayland-dev \
   libpipewire-0.3-dev libspa-0.2-dev libpulse-dev \
   libxkbcommon-dev pkg-config
 ```

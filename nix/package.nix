@@ -9,7 +9,6 @@
   pipewire,
   libxkbcommon,
   libgbm,
-  libopus,
   vulkan-loader,
   wayland,
   libglvnd,
@@ -71,7 +70,6 @@ rustPlatform.buildRustPackage {
     pipewire
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)
-    libopus
     vulkan-loader
     wayland
     pyrowave

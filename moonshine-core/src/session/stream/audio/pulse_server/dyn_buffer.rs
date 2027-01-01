@@ -83,12 +83,20 @@ impl DynPlaybackBuffer {
 	/// Drain `num_frames` from the buffer, mix into `output` with per-channel volume.
 	/// Returns `true` if frames were available, `false` on underrun. With
 	/// `tail`, fewer frames (or none) are mixed if that is all there is; the
-	/// rest of `output` is left silent.
-	pub fn drain_and_mix(&mut self, num_frames: usize, output: &mut [f32], vol: &[f32], tail: bool) -> bool {
+	/// rest of `output` is left silent. When `overwrite` is true, `output` is
+	/// overwritten directly instead of accumulated into.
+	pub fn drain_and_mix(
+		&mut self,
+		num_frames: usize,
+		output: &mut [f32],
+		vol: &[f32],
+		tail: bool,
+		overwrite: bool,
+	) -> bool {
 		match self {
-			Self::Stereo(b) => b.drain_and_mix(num_frames, output, vol, tail),
-			Self::Surround51(b) => b.drain_and_mix(num_frames, output, vol, tail),
-			Self::Surround71(b) => b.drain_and_mix(num_frames, output, vol, tail),
+			Self::Stereo(b) => b.drain_and_mix(num_frames, output, vol, tail, overwrite),
+			Self::Surround51(b) => b.drain_and_mix(num_frames, output, vol, tail, overwrite),
+			Self::Surround71(b) => b.drain_and_mix(num_frames, output, vol, tail, overwrite),
 		}
 	}
 
@@ -125,7 +133,7 @@ mod epoch_tests {
 			}
 			buffer.write(&bytes);
 			let mut out = vec![0.0; 10 * channels as usize];
-			assert!(buffer.drain_and_mix(10, &mut out, &vec![1.0; channels as usize], false));
+			assert!(buffer.drain_and_mix(10, &mut out, &vec![1.0; channels as usize], false, false));
 			for frame in out.chunks_exact(channels as usize) {
 				assert_eq!(&frame[..2], &[0.2, 0.4]);
 				assert!(frame[2..].iter().all(|sample| *sample == 0.0));

@@ -1,0 +1,1519 @@
+From 0476931b21867b1aeb44d0820ebbd54fbea1d2cd Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Mon, 14 Dec 2026 20:14:40 -0700
+Subject: [PATCH] encoder: fuse 1:1 RGB-to-YCbCr conversion into DWT level 0
+
+---
+ pyrowave_c.cpp             |  95 ++++-
+ pyrowave_encoder.cpp       | 424 +++++++++++++++++++-
+ pyrowave_encoder.hpp       |  27 ++
+ shaders/dwt_quant_rgb.comp | 798 +++++++++++++++++++++++++++++++++++++
+ shaders/slangmosh.json     |   9 +
+ 5 files changed, 1342 insertions(+), 11 deletions(-)
+ create mode 100644 shaders/dwt_quant_rgb.comp
+
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 5b4739b..1d5abfd 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1135,7 +1135,8 @@ static pyrowave_result
+ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
+                                   const pyrowave_gpu_sync_operation *acquire,
+                                   const pyrowave_gpu_sync_operation *release,
+-                                  const ViewBuffers &views,
++                                  const ViewBuffers *views,
++                                  const Encoder::RGBInput *rgb,
+                                   const Encoder::BitstreamBuffers &bitstream_buffers,
+                                   CommandBufferHandle cmd = {})
+ {
+@@ -1165,7 +1166,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
+ 		}
+ 	}
+ 
+-	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
++	bool ret = rgb ? encoder->encoder.encode_rgb(*cmd, *rgb, bitstream_buffers)
++	               : encoder->encoder.encode(*cmd, *views, bitstream_buffers);
+ 	if (!ret)
+ 	{
+ 		device->submit_discard(cmd);
+@@ -1245,7 +1247,7 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
+ 	auto prep = pyrowave_encoder_prepare_encode_buffers(encoder, rate_control, bitstream_buffers);
+ 	if (prep != PYROWAVE_SUCCESS)
+ 		return prep;
+-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, bitstream_buffers);
++	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &views, nullptr, bitstream_buffers);
+ }
+ 
+ static pyrowave_result
+@@ -1353,15 +1355,41 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
+ 	}
+ 	device->next_frame_context();
+ 
+-	if (!encoder->scaler_planes[0])
++	auto recognized_cs = [](VkColorSpaceKHR cs) {
++		return cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
++		       cs == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
++		       cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++	};
++	const bool single_plane_rgb = format_ycbcr_num_planes(scaling_info->view.view_format) == 1 &&
++	                              scaling_info->view.view_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
++	                              scaling_info->view.view_format != VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
++	const VkOffset2D crop_offset = scaling_info->crop_rect ? scaling_info->crop_rect->offset : VkOffset2D{ 0, 0 };
++	const uint32_t crop_w = scaling_info->crop_rect ? scaling_info->crop_rect->extent.width : scaling_info->view.width;
++	const uint32_t crop_h = scaling_info->crop_rect ? scaling_info->crop_rect->extent.height : scaling_info->view.height;
++	const bool crop_in_bounds =
++		crop_offset.x >= 0 && crop_offset.y >= 0 &&
++		uint32_t(crop_offset.x) + crop_w <= scaling_info->view.width &&
++		uint32_t(crop_offset.y) + crop_h <= scaling_info->view.height;
++	const bool chroma_dim_ok =
++		encoder->chroma == ChromaSubsampling::Chroma444 ||
++		((encoder->width & 1) == 0 && (encoder->height & 1) == 0);
++	const bool can_fuse_rgb =
++		single_plane_rgb &&
++		recognized_cs(scaling_info->input_color_space) &&
++		recognized_cs(scaling_info->output_color_space) &&
++		scaling_info->output_color_space != VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
++		crop_w == uint32_t(encoder->width) &&
++		crop_h == uint32_t(encoder->height) &&
++		crop_in_bounds &&
++		chroma_dim_ok;
++
++	if (!encoder->scaler_planes[1])
+ 	{
+ 		auto info = ImageCreateInfo::immutable_2d_image(
+ 			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
+ 		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+ 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+ 
+-		encoder->scaler_planes[0] = encoder->device->create_image(info);
+-
+ 		if (encoder->chroma == ChromaSubsampling::Chroma420)
+ 		{
+ 			info.width /= 2;
+@@ -1372,9 +1400,17 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
+ 		encoder->scaler_planes[2] = encoder->device->create_image(info);
+ 	}
+ 
+-	for (auto &plane : encoder->scaler_planes)
+-		if (!plane)
+-			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++	if (!can_fuse_rgb && !encoder->scaler_planes[0])
++	{
++		auto info = ImageCreateInfo::immutable_2d_image(
++			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
++		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		encoder->scaler_planes[0] = encoder->device->create_image(info);
++	}
++
++	if (!encoder->scaler_planes[1] || !encoder->scaler_planes[2] || (!can_fuse_rgb && !encoder->scaler_planes[0]))
++		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+ 	// Validate rate control and allocate bitstream buffers before recording
+ 	// scaler passes into `cmd`. `VideoScaler::rescale` writes timestamp queries
+@@ -1402,6 +1438,45 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
+ 		}
+ 	}
+ 
++	if (can_fuse_rgb)
++	{
++		ImageHandle wrapped_image;
++		ImageViewHandle wrapped_view;
++		if (!wrap_view(device, scaling_info->view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
++		{
++			device->submit_discard(cmd);
++			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++		}
++
++		const uint32_t hdr = scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
++		const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW ? 1u : 0u;
++		encoder->color = { hdr, hdr, hdr, narrow, 0 };
++
++		Encoder::RGBInput rgb = {};
++		rgb.input = wrapped_view.get();
++		rgb.chroma_images[0] = encoder->scaler_planes[1].get();
++		rgb.chroma_images[1] = encoder->scaler_planes[2].get();
++		rgb.chroma_views[0] = &encoder->scaler_planes[1]->get_view();
++		rgb.chroma_views[1] = &encoder->scaler_planes[2]->get_view();
++		rgb.input_color_space = scaling_info->input_color_space;
++		rgb.output_color_space = scaling_info->output_color_space;
++		rgb.ycbcr_range = scaling_info->ycbcr_range;
++		rgb.ycbcr_range_bit_depth = ycbcr_range_bit_depth;
++		rgb.ycbcr_chroma_midpoint = scaling_info->ycbcr_chroma_midpoint;
++		rgb.range_scale = encoder->ycbcr_scaling_factor;
++		rgb.intermediate_plane_format = scaling_info->intermediate_plane_format;
++		rgb.crop_offset = crop_offset;
++		rgb.skip_dither = scaling_info->skip_dither;
++		for (uint32_t i = 0; i < layer_count; i++)
++		{
++			rgb.overlays[i].view = layer_views[i];
++			rgb.overlays[i].offset = { layers[i].x, layers[i].y };
++			rgb.overlays[i].opacity = layers[i].opacity;
++			rgb.overlays[i].opaque = layers[i].opaque;
++		}
++		return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, nullptr, &rgb, bitstream_buffers, std::move(cmd));
++	}
++
+ 	for (int i = 0; i < 3; i++)
+ 	{
+ 		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
+@@ -1522,7 +1597,7 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
+ 	for (int i = 0; i < 3; i++)
+ 		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
+ 	buffers.range_scale = encoder->ycbcr_scaling_factor;
+-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, buffers, bitstream_buffers, std::move(cmd));
++	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &buffers, nullptr, bitstream_buffers, std::move(cmd));
+ }
+ 
+ static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 39e6c95..94f40db 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -5,6 +5,9 @@
+ #include "buffer.hpp"
+ #include "image.hpp"
+ #include "math.hpp"
++#include "muglm/muglm_impl.hpp"
++#include "muglm/matrix_helper.hpp"
++#include "transforms.hpp"
+ #include "pyrowave_common.hpp"
+ #include <algorithm>
+ #include <cmath>
+@@ -104,11 +107,13 @@ struct Encoder::Impl final : public WaveletBuffers
+ 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
+ 
+ 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
++	bool encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers);
+ 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 
+ 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
+ 	bool dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, float quant_scale);
++	bool dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float quant_scale);
+ 	bool quant(CommandBuffer &cmd, float quant_scale);
+ 	bool analyze_rdo(CommandBuffer &cmd);
+ 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
+@@ -623,7 +628,6 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 	cmd.set_specialization_constant_mask(0);
+ 	return true;
+ }
+-
+ bool Encoder::Impl::dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, float quant_scale)
+ {
+ 	if (!device->supports_subgroup_size_log2(true, 3, 7))
+@@ -723,6 +727,360 @@ bool Encoder::Impl::dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, floa
+ 	return true;
+ }
+ 
++bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float quant_scale)
++{
++	if (!device->supports_subgroup_size_log2(true, 3, 7))
++	{
++		LOGI("No compatible subgroup size config.\n");
++		return false;
++	}
++
++	enum
++	{
++		RGB_CONTROL_CHROMA_SUBSAMPLE_BIT = 1 << 0,
++		RGB_CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1,
++		RGB_CONTROL_DITHER_BIT = 1 << 2,
++		RGB_CONTROL_OVERLAY_BIT = 1 << 3,
++		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4
++	};
++
++	enum
++	{
++		RGB_TRANSFER_IDENTITY = 0,
++		RGB_TRANSFER_SRGB = 1,
++		RGB_TRANSFER_PQ = 2
++	};
++
++	struct DWTQuantRGBUBO
++	{
++		vec4 gamma_space_transform[3];
++		vec4 primary_transform[3];
++		vec4 quant_resolution;
++		vec4 rdo_distortion_scale;
++		ivec4 block_offset;
++		ivec4 overlay_rect[2];
++		ivec2 resolution;
++		ivec2 aligned_resolution;
++		ivec2 level_resolution;
++		ivec2 resolution_8x8_blocks;
++		ivec2 crop_offset;
++		vec2 overlay_opacity;
++		uvec2 overlay_opaque;
++		int32_t block_stride;
++		float dither_strength;
++		float range_scale;
++		int32_t pad;
++	};
++
++	uint32_t flags = 0;
++	uint32_t eotf = RGB_TRANSFER_IDENTITY;
++	uint32_t oetf = RGB_TRANSFER_IDENTITY;
++
++	switch (rgb.input_color_space)
++	{
++	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
++		if (!format_is_srgb(rgb.input->get_format()))
++			eotf = RGB_TRANSFER_SRGB;
++		break;
++	case VK_COLOR_SPACE_HDR10_ST2084_EXT:
++		eotf = RGB_TRANSFER_PQ;
++		break;
++	default:
++		break;
++	}
++
++	switch (rgb.output_color_space)
++	{
++	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
++		oetf = RGB_TRANSFER_SRGB;
++		break;
++	case VK_COLOR_SPACE_HDR10_ST2084_EXT:
++		oetf = RGB_TRANSFER_PQ;
++		break;
++	default:
++		break;
++	}
++
++	if (oetf == eotf)
++	{
++		eotf = RGB_TRANSFER_IDENTITY;
++		oetf = RGB_TRANSFER_IDENTITY;
++	}
++
++	if (rgb.input_color_space != rgb.output_color_space)
++		flags |= RGB_CONTROL_PRIMARY_CONVERSION_BIT;
++	if (chroma == ChromaSubsampling::Chroma420)
++		flags |= RGB_CONTROL_CHROMA_SUBSAMPLE_BIT;
++
++	float dither_strength = 0.0f;
++	if (rgb.intermediate_plane_format == VK_FORMAT_R8_UNORM)
++	{
++		flags |= RGB_CONTROL_QUANTIZE_8BIT_BIT;
++		if (!rgb.skip_dither)
++		{
++			flags |= RGB_CONTROL_DITHER_BIT;
++			dither_strength = 1.0f / 255.0f;
++		}
++	}
++
++	ivec4 overlay_rect[2] = {};
++	vec2 overlay_opacity = vec2(0.0f);
++	uvec2 overlay_opaque = uvec2(0u);
++	for (unsigned i = 0; i < 2; i++)
++	{
++		if (!rgb.overlays[i].view)
++			continue;
++		flags |= RGB_CONTROL_OVERLAY_BIT;
++		overlay_rect[i] = ivec4(rgb.overlays[i].offset.x, rgb.overlays[i].offset.y,
++		                        int(rgb.overlays[i].view->get_view_width()),
++		                        int(rgb.overlays[i].view->get_view_height()));
++		overlay_opacity[i] = rgb.overlays[i].opacity;
++		overlay_opaque[i] = rgb.overlays[i].opaque ? 1u : 0u;
++	}
++
++	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++	// Level 0 Y: fused 1:1 RGB -> YCbCr -> DWT L0 Y -> Quant HL0/LH0/HH0 + LL0 + Cb/Cr.
++	cmd.set_program(shaders.dwt_quant_rgb[Configuration::get().get_precision()]);
++	cmd.set_subgroup_size_log2(true, 3, 7);
++	cmd.set_specialization_constant_mask(0xf);
++	cmd.set_specialization_constant(0, flags);
++	cmd.set_specialization_constant(1, eotf);
++	cmd.set_specialization_constant(2, oetf);
++	cmd.set_specialization_constant(3, false);
++
++	cmd.set_texture(0, 0, *rgb.input);
++	cmd.set_storage_texture(0, 1, *component_ll_views[0][0]);
++	cmd.set_storage_buffer(0, 2, *meta_buffer);
++	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
++	cmd.set_storage_buffer(0, 4, *payload_data);
++	cmd.set_unorm_storage_texture(0, 5, *rgb.chroma_views[0]);
++	cmd.set_unorm_storage_texture(0, 6, *rgb.chroma_views[1]);
++	cmd.set_texture(0, 7, rgb.overlays[0].view ? *rgb.overlays[0].view : *rgb.input);
++	cmd.set_texture(0, 8, rgb.overlays[1].view ? *rgb.overlays[1].view : *rgb.input);
++
++	auto *ubo = cmd.allocate_typed_constant_data<DWTQuantRGBUBO>(0, 9, 1);
++	*ubo = {};
++
++	vec3 cr_row, y_row, cb_row;
++	if (rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++	{
++		cr_row = vec3(0.5f, -0.459786f, -0.0402143f);
++		y_row = vec3(0.2627f, 0.678f, 0.0593f);
++		cb_row = vec3(-0.13963f, -0.36037f, 0.5f);
++	}
++	else
++	{
++		cr_row = vec3(0.5f, -0.454153f, -0.0458471f);
++		y_row = vec3(0.2126f, 0.7152f, 0.0722f);
++		cb_row = vec3(-0.114572f, -0.385428f, 0.5f);
++	}
++
++	float luma_scale = 1.0f, luma_offset = 0.0f, chroma_scale = 1.0f;
++	if (rgb.ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW)
++	{
++		float code_unit = float(1u << (rgb.ycbcr_range_bit_depth - 8u)) /
++		                  float((1u << rgb.ycbcr_range_bit_depth) - 1u);
++		luma_scale = 219.0f * code_unit;
++		luma_offset = 16.0f * code_unit;
++		chroma_scale = 224.0f * code_unit;
++	}
++
++	ubo->gamma_space_transform[0] = vec4(cr_row * chroma_scale, rgb.ycbcr_chroma_midpoint);
++	ubo->gamma_space_transform[1] = vec4(y_row * luma_scale, luma_offset);
++	ubo->gamma_space_transform[2] = vec4(cb_row * chroma_scale, rgb.ycbcr_chroma_midpoint);
++
++	if (rgb.input_color_space != rgb.output_color_space)
++	{
++		const Primaries bt709 = {
++			{ 0.640f, 0.330f },
++			{ 0.300f, 0.600f },
++			{ 0.150f, 0.060f },
++			{ 0.3127f, 0.3290f },
++		};
++		const Primaries bt2020 = {
++			{ 0.708f, 0.292f },
++			{ 0.170f, 0.797f },
++			{ 0.131f, 0.046f },
++			{ 0.3127f, 0.3290f },
++		};
++
++		auto &output_primaries = rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
++		auto &input_primaries = rgb.input_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
++		mat3 conv = inverse(compute_xyz_matrix(output_primaries)) * compute_xyz_matrix(input_primaries);
++
++		float sdr_scale = 1.0f;
++		if (rgb.input_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++			sdr_scale = 203.0f;
++		else if (rgb.input_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++			sdr_scale = 80.0f;
++
++		if (rgb.output_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++			sdr_scale /= 80.0f;
++		else if (rgb.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++			sdr_scale /= 203.0f;
++
++		ubo->primary_transform[0] = vec4(sdr_scale * conv[0], 0.0f);
++		ubo->primary_transform[1] = vec4(sdr_scale * conv[1], 0.0f);
++		ubo->primary_transform[2] = vec4(sdr_scale * conv[2], 0.0f);
++	}
++
++	const uint32_t l0_width = get_level_width(0);
++	const uint32_t l0_height = get_level_height(0);
++	ubo->resolution = ivec2(width, height);
++	ubo->aligned_resolution = ivec2(aligned_width, aligned_height);
++	ubo->level_resolution = ivec2(int(l0_width), int(l0_height));
++	ubo->resolution_8x8_blocks = ivec2(int((l0_width + 7) / 8), int((l0_height + 7) / 8));
++	ubo->crop_offset = ivec2(rgb.crop_offset.x, rgb.crop_offset.y);
++	ubo->overlay_rect[0] = overlay_rect[0];
++	ubo->overlay_rect[1] = overlay_rect[1];
++	ubo->overlay_opacity = overlay_opacity;
++	ubo->overlay_opaque = overlay_opaque;
++	ubo->block_stride = block_meta[0][0][1].block_stride_8x8;
++	ubo->dither_strength = dither_strength;
++	ubo->range_scale = rgb.range_scale;
++
++	for (int band = 1; band < 4; band++)
++	{
++		float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, 0, band) : quant_scale;
++		ubo->quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
++		ubo->rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, 0, band) * (1.0f / 256.0f);
++		ubo->block_offset[band] = block_meta[0][0][band].block_offset_8x8;
++	}
++
++	PYROWAVE_BEGIN_REGION(cmd, "DWT+Quant level 0 Y (RGB fused)");
++	cmd.dispatch((aligned_width + 31) / 32, (aligned_height + 31) / 32, 1);
++	PYROWAVE_END_REGION(cmd);
++
++	// Transition written chroma planes for sampling and synchronize LL0.
++	for (int i = 0; i < 2; i++)
++	{
++		cmd.image_barrier(*rgb.chroma_images[i],
++		                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++
++	// Remaining passes use standard dwt_quant.
++	cmd.set_program(shaders.dwt_quant[Configuration::get().get_precision()]);
++	cmd.set_subgroup_size_log2(true, 3, 7);
++	cmd.set_storage_buffer(0, 2, *meta_buffer);
++	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
++	cmd.set_storage_buffer(0, 4, *payload_data);
++	cmd.set_specialization_constant_mask(0xf);
++	cmd.set_specialization_constant(3, false);
++
++	// For 4:4:4, Cb and Cr also need Level 0 DWT+Quant from chroma_views[0..1].
++	if (chroma == ChromaSubsampling::Chroma444)
++	{
++		cmd.set_specialization_constant(2, false);
++		for (int c = 1; c < NumComponents; c++)
++		{
++			DWTQuantPushData push = {};
++			push.level_resolution = ivec2(int(l0_width), int(l0_height));
++			push.resolution_8x8_blocks = ivec2(int((l0_width + 7) / 8), int((l0_height + 7) / 8));
++			push.block_stride = block_meta[c][0][1].block_stride_8x8;
++			for (int band = 1; band < 4; band++)
++			{
++				float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, c, band) : quant_scale;
++				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
++				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, c, band) * (1.0f / 256.0f);
++				push.block_offset[band] = block_meta[c][0][band].block_offset_8x8;
++			}
++			push.resolution = ivec2(int(rgb.chroma_views[c - 1]->get_view_width()),
++			                        int(rgb.chroma_views[c - 1]->get_view_height()));
++			push.aligned_resolution = ivec2(aligned_width, aligned_height);
++			push.inv_resolution = vec2(1.0f / float(push.resolution.x), 1.0f / float(push.resolution.y));
++			cmd.set_texture(0, 0, *rgb.chroma_views[c - 1], *mirror_repeat_sampler);
++			cmd.set_specialization_constant(0, true);
++			cmd.set_specialization_constant(1, rgb.range_scale);
++			cmd.push_constants(&push, 0, sizeof(push));
++			cmd.set_storage_texture(0, 1, *component_ll_views[c][0]);
++
++			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level 0, component %u", c);
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			PYROWAVE_END_REGION(cmd);
++		}
++		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++
++	// Levels 1..DecompositionLevels-1.
++	for (int output_level = 1; output_level < DecompositionLevels; output_level++)
++	{
++		const bool is_coarsest = output_level == DecompositionLevels - 1;
++		const uint32_t level_width = get_level_width(output_level);
++		const uint32_t level_height = get_level_height(output_level);
++		cmd.set_specialization_constant(2, is_coarsest);
++
++		for (int c = 0; c < NumComponents; c++)
++		{
++			DWTQuantPushData push = {};
++			push.level_resolution = ivec2(int(level_width), int(level_height));
++			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
++			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
++
++			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
++			{
++				float quant_res = quant_scale < 0.0f ? get_quant_resolution(output_level, c, band) : quant_scale;
++				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
++				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(output_level, c, band) * (1.0f / 256.0f);
++				push.block_offset[band] = block_meta[c][output_level][band].block_offset_8x8;
++			}
++
++			const bool is_chroma_plane_input =
++				(output_level == 1 && chroma == ChromaSubsampling::Chroma420 && c != 0);
++
++			if (is_chroma_plane_input)
++			{
++				push.resolution = ivec2(int(rgb.chroma_views[c - 1]->get_view_width()),
++				                        int(rgb.chroma_views[c - 1]->get_view_height()));
++				push.aligned_resolution = ivec2(aligned_width >> output_level,
++				                                aligned_height >> output_level);
++				cmd.set_texture(0, 0, *rgb.chroma_views[c - 1], *mirror_repeat_sampler);
++				cmd.set_specialization_constant(0, true);
++				cmd.set_specialization_constant(1, rgb.range_scale);
++			}
++			else
++			{
++				push.resolution = ivec2(int(component_ll_views[c][output_level - 1]->get_view_width()),
++				                        int(component_ll_views[c][output_level - 1]->get_view_height()));
++				push.aligned_resolution = push.resolution;
++				cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
++				cmd.set_specialization_constant(0, false);
++				cmd.set_specialization_constant(1, 1.0f);
++			}
++
++			push.inv_resolution.x = 1.0f / float(push.resolution.x);
++			push.inv_resolution.y = 1.0f / float(push.resolution.y);
++			cmd.push_constants(&push, 0, sizeof(push));
++			cmd.set_storage_texture(0, 1, *component_ll_views[c][output_level]);
++
++			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level %u, component %u", output_level, c);
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			PYROWAVE_END_REGION(cmd);
++		}
++
++		if (!is_coarsest)
++		{
++			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		}
++		else
++		{
++			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++		}
++	}
++
++	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
++	cmd.set_specialization_constant_mask(0);
++	return true;
++}
++
+ size_t Encoder::Impl::compute_num_critical_packets(int bands, const void *meta_, size_t packet_boundary, size_t padding_size) const
+ {
+ 	auto *meta = static_cast<const BitstreamPacket *>(meta_);
+@@ -1368,6 +1726,65 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
+ 	return true;
+ }
+ 
++bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers)
++{
++	sequence_count = (sequence_count + 1) & SequenceCountMask;
++
++	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	if (wavelet_img_low_res)
++	{
++		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	for (int i = 0; i < 2; i++)
++	{
++		cmd.image_barrier(*rgb.chroma_images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
++	cmd.fill_buffer(*bucket_buffer, 0);
++	cmd.fill_buffer(*quant_buffer, 0);
++
++	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	cmd.enable_subgroup_size_control(true);
++	if (!dwt_quant_rgb(cmd, rgb, -1.0f))
++	{
++		cmd.enable_subgroup_size_control(false);
++		return false;
++	}
++
++	if (!analyze_rdo(cmd))
++	{
++		cmd.enable_subgroup_size_control(false);
++		return false;
++	}
++
++	if (!resolve_rdo(cmd, buffers.target_size))
++	{
++		cmd.enable_subgroup_size_control(false);
++		return false;
++	}
++
++	if (!block_packing(cmd, buffers, -1.0f))
++	{
++		cmd.enable_subgroup_size_control(false);
++		return false;
++	}
++
++	cmd.enable_subgroup_size_control(false);
++	return true;
++}
++
+ Encoder::Encoder()
+ {
+ 	impl.reset(new Impl);
+@@ -1411,6 +1828,11 @@ bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const Bitstre
+ 	return impl->encode(cmd, views, buffers);
+ }
+ 
++bool Encoder::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers)
++{
++	return impl->encode_rgb(cmd, rgb, buffers);
++}
++
+ const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)
+ {
+ 	return *impl->component_layer_views[component][level];
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index 226a84a..12a9ded 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -6,11 +6,13 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include "pyrowave_config.hpp"
++#include "vulkan_headers.hpp"
+ 
+ namespace Vulkan
+ {
+ class Device;
+ class Buffer;
++class Image;
+ class ImageView;
+ class CommandBuffer;
+ }
+@@ -34,8 +36,33 @@ public:
+ 		size_t target_size;
+ 	};
+ 
++	struct RGBInput
++	{
++		const Vulkan::ImageView *input = nullptr;
++		const Vulkan::Image *chroma_images[2] = {};
++		const Vulkan::ImageView *chroma_views[2] = {};
++		VkColorSpaceKHR input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++		VkColorSpaceKHR output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++		VkSamplerYcbcrRange ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
++		unsigned ycbcr_range_bit_depth = 8;
++		float ycbcr_chroma_midpoint = 0.5f;
++		float range_scale = 1.0f;
++		VkFormat intermediate_plane_format = VK_FORMAT_R8_UNORM;
++		VkOffset2D crop_offset = {};
++		bool skip_dither = false;
++		struct Overlay
++		{
++			const Vulkan::ImageView *view = nullptr;
++			VkOffset2D offset = {};
++			float opacity = 1.0f;
++			bool opaque = false;
++		};
++		Overlay overlays[2];
++	};
++
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool ll_only = false);
+ 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
++	bool encode_rgb(Vulkan::CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers);
+ 
+ 	// Debug hackery
+ 	const Vulkan::ImageView &get_wavelet_band(int component, int level);
+diff --git a/shaders/dwt_quant_rgb.comp b/shaders/dwt_quant_rgb.comp
+new file mode 100644
+index 0000000..6046805
+--- /dev/null
++++ b/shaders/dwt_quant_rgb.comp
+@@ -0,0 +1,798 @@
++#version 450
++// Copyright (c) 2025-2026 Hans-Kristian Arntzen
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_KHR_shader_subgroup_vote : require
++#extension GL_KHR_shader_subgroup_shuffle_relative : require
++#extension GL_KHR_shader_subgroup_clustered : require
++#extension GL_EXT_samplerless_texture_functions : require
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++
++#include "dwt_quant_scale.h"
++#include "constants.h"
++
++layout(local_size_x = 64) in;
++
++const int CONTROL_CHROMA_SUBSAMPLE_BIT = 1 << 0;
++const int CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1;
++const int CONTROL_DITHER_BIT = 1 << 2;
++const int CONTROL_OVERLAY_BIT = 1 << 3;
++const int CONTROL_QUANTIZE_8BIT_BIT = 1 << 4;
++
++layout(constant_id = 0) const int CONTROL = 0;
++layout(constant_id = 1) const int EOTF = 0;
++layout(constant_id = 2) const int OETF = 0;
++layout(constant_id = 3) const bool SkipQuantScale = false;
++
++const bool CHROMA_SUBSAMPLE = (CONTROL & CONTROL_CHROMA_SUBSAMPLE_BIT) != 0;
++const bool PRIMARY_CONVERSION = (CONTROL & CONTROL_PRIMARY_CONVERSION_BIT) != 0;
++const bool DITHER = (CONTROL & CONTROL_DITHER_BIT) != 0;
++const bool OVERLAY = (CONTROL & CONTROL_OVERLAY_BIT) != 0;
++const bool QUANTIZE_8BIT = (CONTROL & CONTROL_QUANTIZE_8BIT_BIT) != 0;
++
++const int TRANSFER_IDENTITY = 0;
++const int TRANSFER_SRGB = 1;
++const int TRANSFER_PQ = 2;
++
++layout(set = 0, binding = 0) uniform mediump texture2D uTexture;
++layout(set = 0, binding = 1) writeonly uniform mediump image2D uOutputLL;
++
++struct QuantStats
++{
++    float16_t square_error;
++    uint16_t payload_cost;
++};
++
++struct BlockMeta
++{
++    uint code_word;
++    uint offset;
++};
++
++// Fit into 64 bytes.
++struct BlockStats
++{
++    uint num_planes;
++    QuantStats errors[15];
++};
++
++layout(set = 0, binding = 2) writeonly buffer SSBOMeta
++{
++    BlockMeta meta[];
++} block_meta;
++
++layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
++{
++    BlockStats stats[];
++} block_stats;
++
++layout(set = 0, binding = 4) buffer Payloads
++{
++    layout(offset = 0) uint counter;
++    layout(offset = 8) uint8_t data[];
++} payload_data;
++
++layout(set = 0, binding = 5) writeonly uniform mediump image2D uChromaCb;
++layout(set = 0, binding = 6) writeonly uniform mediump image2D uChromaCr;
++layout(set = 0, binding = 7) uniform mediump texture2D uOverlay0;
++layout(set = 0, binding = 8) uniform mediump texture2D uOverlay1;
++
++layout(set = 0, binding = 9) uniform UBO
++{
++    layout(row_major) mat4x3 gamma_space_transform;
++    mat3 primary_transform;
++    vec4 quant_resolution;
++    vec4 rdo_distortion_scale;
++    ivec4 block_offset;
++    ivec4 overlay_rect[2];
++    ivec2 resolution;
++    ivec2 aligned_resolution;
++    ivec2 level_resolution;
++    ivec2 resolution_8x8_blocks;
++    ivec2 crop_offset;
++    vec2 overlay_opacity;
++    uvec2 overlay_opaque;
++    int block_stride;
++    float dither_strength;
++    float range_scale;
++    int _pad;
++} ubo;
++
++uint local_index;
++
++#include "dwt_common.h"
++
++#define D(x) ((x) - 0.5)
++const mediump float dither[16] = float[](
++    D(0.0625), D(0.5625), D(0.1875), D(0.6875),
++    D(0.8125), D(0.3125), D(0.9375), D(0.4375),
++    D(0.25),   D(0.75),   D(0.125),  D(0.625),
++    D(1.00),   D(0.5),    D(0.875),  D(0.375));
++#undef D
++
++mediump vec3 decode_srgb(mediump vec3 c)
++{
++    bvec3 small = lessThanEqual(c, vec3(0.0404482362771082));
++    mediump vec3 small_side = c / 12.92;
++    mediump vec3 pow_side = pow(((c + 0.055) / 1.055), vec3(2.4));
++    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
++}
++
++mediump vec3 encode_srgb(mediump vec3 c)
++{
++    bvec3 small = lessThanEqual(c, vec3(0.0031308));
++    mediump vec3 small_side = c * 12.92;
++    mediump vec3 pow_side = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
++    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
++}
++
++f16vec4 blend_overlay(f16vec4 v, ivec2 input_coord, int i)
++{
++    ivec4 rect = ubo.overlay_rect[i];
++    ivec2 rel = input_coord - rect.xy;
++    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
++        return v;
++    f16vec4 o = f16vec4(i == 0 ? texelFetch(uOverlay0, rel, 0) : texelFetch(uOverlay1, rel, 0));
++    if (ubo.overlay_opaque[i] != 0u)
++        o.a = float16_t(1.0);
++    o *= float16_t(ubo.overlay_opacity[i]);
++    v.rgb = o.rgb + v.rgb * (float16_t(1.0) - o.a);
++    return v;
++}
++
++f16vec4 apply_eotf(f16vec4 v)
++{
++    if (EOTF == TRANSFER_SRGB)
++    {
++        v.rgb = f16vec3(decode_srgb(v.rgb));
++    }
++    else if (EOTF == TRANSFER_PQ)
++    {
++        const float m1 = 0.1593017578125;
++        const float m2 = 78.84375;
++        const float c2 = 18.8515625;
++        const float c3 = 18.6875;
++        const float c1 = c3 - c2 + 1.0;
++        vec3 e_pow = pow(vec3(v.rgb), vec3(1.0 / m2));
++        vec3 num = max(e_pow - c1, vec3(0.0));
++        vec3 den = c2 - c3 * e_pow;
++        v.rgb = f16vec3(pow(num / den, vec3(1.0 / m1)) * 10000.0);
++    }
++    return v;
++}
++
++f16vec4 apply_primary_transform(f16vec4 v)
++{
++    if (PRIMARY_CONVERSION)
++        v = f16vec4(ubo.primary_transform * vec3(v.rgb), v.a);
++    return v;
++}
++
++f16vec4 apply_oetf(f16vec4 v)
++{
++    if (OETF == TRANSFER_SRGB)
++    {
++        v.rgb = f16vec3(encode_srgb(max(vec3(v.rgb), vec3(0.0))));
++    }
++    else if (OETF == TRANSFER_PQ)
++    {
++        vec3 y = clamp(vec3(v.rgb) / 10000.0, vec3(0.0), vec3(1.0));
++        const float c1 = 0.8359375;
++        const float c2 = 18.8515625;
++        const float c3 = 18.6875;
++        const float m1 = 0.1593017578125;
++        const float m2 = 78.84375;
++        vec3 num = c1 + c2 * pow(y, vec3(m1));
++        vec3 den = 1.0 + c3 * pow(y, vec3(m1));
++        vec3 n = pow(num / den, vec3(m2));
++        v.rgb = f16vec3(n);
++    }
++    return v;
++}
++
++bool tile_overlaps_rect(ivec2 tile_min, ivec2 tile_max, ivec4 rect)
++{
++    if (rect.z <= 0 || rect.w <= 0)
++        return false;
++    ivec2 r_min = rect.xy;
++    ivec2 r_max = rect.xy + rect.zw;
++    return all(lessThan(tile_min, r_max)) && all(greaterThan(tile_max, r_min));
++}
++
++vec3 fetch_converted_rgb(ivec2 mc, bool wg_has_overlay)
++{
++    ivec2 input_coord = mc + ubo.crop_offset;
++    f16vec4 v = f16vec4(texelFetch(uTexture, input_coord, 0));
++    if (OVERLAY && wg_has_overlay)
++    {
++        v = blend_overlay(v, input_coord, 0);
++        v = blend_overlay(v, input_coord, 1);
++    }
++    v = apply_eotf(v);
++    v = apply_primary_transform(v);
++    v = apply_oetf(v);
++    return clamp(vec3(v.rgb), vec3(0.0), vec3(1.0));
++}
++
++FLOAT finalize_luma(float y, ivec2 mc)
++{
++    if (DITHER)
++        y += dither[(mc.y & 3) * 4 + (mc.x & 3)] * ubo.dither_strength;
++    y = clamp(y, 0.0, 1.0);
++    if (QUANTIZE_8BIT)
++        y = round(y * 255.0) * (1.0 / 255.0);
++    if (ubo.range_scale != 1.0)
++        y *= ubo.range_scale;
++    return FLOAT(y - 0.5);
++}
++
++ivec2 mirror_coord(ivec2 c)
++{
++    c = abs(c);
++    c = mix(c, 2 * (ubo.aligned_resolution - 1) - c, greaterThanEqual(c, ubo.aligned_resolution));
++    return min(c, ubo.resolution - 1);
++}
++
++void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
++{
++    ivec2 local_xy = ivec2(APRON) + 2 * quad_xy;
++    ivec2 img_xy = ivec2(gl_WorkGroupID.xy) * BLOCK_SIZE + 2 * quad_xy;
++    ivec2 max_c = ubo.resolution - 1;
++
++    ivec2 mc00 = min(img_xy + ivec2(0, 0), max_c);
++    ivec2 mc10 = min(img_xy + ivec2(1, 0), max_c);
++    ivec2 mc01 = min(img_xy + ivec2(0, 1), max_c);
++    ivec2 mc11 = min(img_xy + ivec2(1, 1), max_c);
++
++    vec3 rgb00 = fetch_converted_rgb(mc00, wg_has_overlay);
++    vec3 rgb10 = fetch_converted_rgb(mc10, wg_has_overlay);
++    vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
++    vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
++
++    if (CHROMA_SUBSAMPLE)
++    {
++        // Only compute Y per pixel; average RGB across the 2x2 quad before Cb/Cr matrix multiply.
++        vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
++                         ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
++        FLOAT y00 = finalize_luma(float(float16_t(dot(vec4(rgb00, 1.0), rowY))), mc00);
++        FLOAT y10 = finalize_luma(float(float16_t(dot(vec4(rgb10, 1.0), rowY))), mc10);
++        FLOAT y01 = finalize_luma(float(float16_t(dot(vec4(rgb01, 1.0), rowY))), mc01);
++        FLOAT y11 = finalize_luma(float(float16_t(dot(vec4(rgb11, 1.0), rowY))), mc11);
++
++        store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
++        store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
++
++        if (all(lessThan(img_xy, ubo.resolution)))
++        {
++            ivec2 chroma_coord = img_xy >> 1;
++            vec3 avg_rgb = 0.25 * (rgb00 + rgb10 + rgb01 + rgb11);
++            vec3 ycbcr = f16vec3(ubo.gamma_space_transform * vec4(avg_rgb, 1.0));
++            vec2 cbcr = ycbcr.br;
++            if (DITHER)
++                cbcr += dither[(chroma_coord.y & 3) * 4 + (chroma_coord.x & 3)] * ubo.dither_strength;
++            imageStore(uChromaCb, chroma_coord, cbcr.xxxx);
++            imageStore(uChromaCr, chroma_coord, cbcr.yyyy);
++        }
++        return;
++    }
++
++    vec3 ycbcr00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
++    vec3 ycbcr10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
++    vec3 ycbcr01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
++    vec3 ycbcr11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
++
++    FLOAT y00 = finalize_luma(ycbcr00.g, mc00);
++    FLOAT y10 = finalize_luma(ycbcr10.g, mc10);
++    FLOAT y01 = finalize_luma(ycbcr01.g, mc01);
++    FLOAT y11 = finalize_luma(ycbcr11.g, mc11);
++
++    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
++    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
++
++    if (all(lessThan(img_xy, ubo.resolution)))
++    {
++        vec2 c00 = ycbcr00.br;
++        vec2 c10 = ycbcr10.br;
++        vec2 c01 = ycbcr01.br;
++        vec2 c11 = ycbcr11.br;
++        if (DITHER)
++        {
++            c00 += dither[((img_xy.y + 0) & 3) * 4 + ((img_xy.x + 0) & 3)] * ubo.dither_strength;
++            c10 += dither[((img_xy.y + 0) & 3) * 4 + ((img_xy.x + 1) & 3)] * ubo.dither_strength;
++            c01 += dither[((img_xy.y + 1) & 3) * 4 + ((img_xy.x + 0) & 3)] * ubo.dither_strength;
++            c11 += dither[((img_xy.y + 1) & 3) * 4 + ((img_xy.x + 1) & 3)] * ubo.dither_strength;
++        }
++        imageStore(uChromaCb, img_xy + ivec2(0, 0), c00.xxxx);
++        imageStore(uChromaCr, img_xy + ivec2(0, 0), c00.yyyy);
++        if (img_xy.x + 1 < ubo.resolution.x)
++        {
++            imageStore(uChromaCb, img_xy + ivec2(1, 0), c10.xxxx);
++            imageStore(uChromaCr, img_xy + ivec2(1, 0), c10.yyyy);
++        }
++        if (img_xy.y + 1 < ubo.resolution.y)
++        {
++            imageStore(uChromaCb, img_xy + ivec2(0, 1), c01.xxxx);
++            imageStore(uChromaCr, img_xy + ivec2(0, 1), c01.yyyy);
++            if (img_xy.x + 1 < ubo.resolution.x)
++            {
++                imageStore(uChromaCb, img_xy + ivec2(1, 1), c11.xxxx);
++                imageStore(uChromaCr, img_xy + ivec2(1, 1), c11.yyyy);
++            }
++        }
++    }
++}
++
++FLOAT sample_apron_luma(ivec2 raw_coord, bool wg_has_overlay)
++{
++    ivec2 mc = mirror_coord(raw_coord);
++    vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
++                     ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
++    float y = float(float16_t(dot(vec4(fetch_converted_rgb(mc, wg_has_overlay), 1.0), rowY)));
++    return finalize_luma(y, mc);
++}
++
++void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
++{
++    ivec2 raw_xy = base_coord + local_xy;
++    FLOAT y00 = sample_apron_luma(raw_xy + ivec2(0, 0), wg_has_overlay);
++    FLOAT y10 = sample_apron_luma(raw_xy + ivec2(1, 0), wg_has_overlay);
++    FLOAT y01 = sample_apron_luma(raw_xy + ivec2(0, 1), wg_has_overlay);
++    FLOAT y11 = sample_apron_luma(raw_xy + ivec2(1, 1), wg_has_overlay);
++    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
++    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
++}
++
++void load_rgb_with_apron()
++{
++    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE, BLOCK_SIZE) - APRON;
++    ivec2 q0 = unswizzle8x8(local_index);
++
++    bool wg_has_overlay = false;
++    if (OVERLAY)
++    {
++        ivec2 tile_min = max(base_coord, ivec2(0)) + ubo.crop_offset;
++        ivec2 tile_max = min(base_coord + ivec2(BLOCK_SIZE + 2 * APRON), ubo.resolution) + ubo.crop_offset;
++        if (base_coord.x < 0) tile_max.x = max(tile_max.x, APRON + 1 + ubo.crop_offset.x);
++        if (base_coord.y < 0) tile_max.y = max(tile_max.y, APRON + 1 + ubo.crop_offset.y);
++        if (base_coord.x + BLOCK_SIZE + 2 * APRON > ubo.resolution.x)
++            tile_min.x = min(tile_min.x, max(ubo.resolution.x - 1 - APRON, 0) + ubo.crop_offset.x);
++        if (base_coord.y + BLOCK_SIZE + 2 * APRON > ubo.resolution.y)
++            tile_min.y = min(tile_min.y, max(ubo.resolution.y - 1 - APRON, 0) + ubo.crop_offset.y);
++        wg_has_overlay = tile_overlaps_rect(tile_min, tile_max, ubo.overlay_rect[0]) ||
++                         tile_overlaps_rect(tile_min, tile_max, ubo.overlay_rect[1]);
++    }
++
++    // 256 interior 2x2 quads (4 per thread): compute Y into shared_block and write Cb/Cr.
++    for (int qi = 0; qi < 4; qi++)
++    {
++        ivec2 qoff = ivec2((qi & 1) * 8, (qi >> 1) * 8);
++        load_interior_quad(q0 + qoff, wg_has_overlay);
++    }
++
++    // Top and bottom aprons: 64 quads (threads 0..31 top, 32..63 bottom).
++    {
++        uint row_idx = local_index >> 4u;
++        int lx = APRON + 2 * int(local_index & 15u);
++        int ly = row_idx < 2u ? int(row_idx * 2u) : (APRON + BLOCK_SIZE + int((row_idx - 2u) * 2u));
++        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
++    }
++
++    // Left and right aprons: 64 quads (threads 0..31 left, 32..63 right for coalescing).
++    {
++        uint side = local_index >> 5u;
++        uint lane32 = local_index & 31u;
++        int lx = (side == 0u ? 0 : (APRON + BLOCK_SIZE)) + 2 * int(lane32 & 1u);
++        int ly = APRON + 2 * int(lane32 >> 1u);
++        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
++    }
++
++    // 4 corner aprons: 16 quads (threads 0..15).
++    if (local_index < 16u)
++    {
++        uint cx = local_index & 3u;
++        uint cy = local_index >> 2u;
++        int lx = cx < 2u ? int(cx * 2u) : (APRON + BLOCK_SIZE + int((cx - 2u) * 2u));
++        int ly = cy < 2u ? int(cy * 2u) : (APRON + BLOCK_SIZE + int((cy - 2u) * 2u));
++        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
++    }
++}
++
++void forward_transform8x2()
++{
++    const int SIZE = 8;
++    const int PADDED_SIZE = SIZE + 2 * APRON;
++    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
++    VEC2 values[PADDED_SIZE];
++
++    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
++
++    for (int i = 0; i < PADDED_SIZE; i++)
++        values[i] = load_shared(local_coord.y, local_coord.x + i);
++
++    for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++        values[i] += ALPHA * (values[i - 1] + values[i + 1]);
++    for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++        values[i] += BETA * (values[i - 1] + values[i + 1]);
++    for (int i = 3; i < PADDED_SIZE - 3; i += 2)
++        values[i] += GAMMA * (values[i - 1] + values[i + 1]);
++    for (int i = 4; i < PADDED_SIZE - 4; i += 2)
++        values[i] += DELTA * (values[i - 1] + values[i + 1]);
++
++    barrier();
++
++    for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
++    {
++        VEC2 a = values[2 * i + 0];
++        VEC2 b = values[2 * i + 1];
++
++        a *= inv_K;
++        b *= K;
++
++        VEC2 t0 = VEC2(a.x, b.x);
++        VEC2 t1 = VEC2(a.y, b.y);
++
++        int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
++        store_shared(y_coord, 2 * local_coord.y + 0, t0);
++        store_shared(y_coord, 2 * local_coord.y + 1, t1);
++    }
++}
++
++void forward_transform4x2(bool active_lane, int y_offset)
++{
++    const int SIZE = 4;
++    const int PADDED_SIZE = SIZE + 2 * APRON;
++    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
++    VEC2 values[PADDED_SIZE];
++
++    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
++
++    if (active_lane)
++    {
++        for (int i = 0; i < PADDED_SIZE; i++)
++            values[i] = load_shared(local_coord.y, local_coord.x + i);
++
++        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
++        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++            values[i] += BETA * (values[i - 1] + values[i + 1]);
++        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
++            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
++        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
++            values[i] += DELTA * (values[i - 1] + values[i + 1]);
++    }
++
++    barrier();
++
++    if (active_lane)
++    {
++        for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
++        {
++            VEC2 a = values[2 * i + 0];
++            VEC2 b = values[2 * i + 1];
++
++            a *= inv_K;
++            b *= K;
++
++            VEC2 t0 = VEC2(a.x, b.x);
++            VEC2 t1 = VEC2(a.y, b.y);
++
++            int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
++            store_shared(y_coord, 2 * local_coord.y + 0, t0);
++            store_shared(y_coord, 2 * local_coord.y + 1, t1);
++        }
++    }
++}
++
++float max4(vec4 v)
++{
++    vec2 v2 = max(v.xy, v.zw);
++    return max(v2.x, v2.y);
++}
++
++int scan_clustered8(int v)
++{
++    for (uint i = 1; i < 8; i *= 2)
++    {
++        int up = subgroupShuffleUp(v, i);
++        v += (gl_SubgroupInvocationID & 7u) >= i ? up : 0;
++    }
++
++    return v;
++}
++
++void compute_quant_scale(float max_wave_texels, out uint quant_code, out float quant_scale)
++{
++    if (SkipQuantScale || max_wave_texels < 1.0)
++    {
++        quant_code = ENCODE_QUANT_IDENTITY;
++        quant_scale = 1.0;
++    }
++    else
++    {
++        int e;
++        frexp(max_wave_texels - 0.25, e);
++        float target_max = float(1 << e) - 0.25;
++        float inv_scale = max_wave_texels / target_max;
++        quant_code = encode_quant_scale(inv_scale);
++        quant_scale = 1.0 / decode_quant_scale(quant_code);
++    }
++}
++
++float compute_square_error(mat2x4 v, int q, float rdo_scale, out uint num_significant_values)
++{
++    v = mat2x4(abs(v[0]), abs(v[1]));
++    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
++    num_significant_values = 0;
++    for (int j = 0; j < 2; j++)
++        for (int i = 0; i < 4; i++)
++            if (iv[j][i] != 0.0)
++                num_significant_values++;
++    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
++    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
++    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
++    mat2x4 err = v - iv;
++    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
++    return (dot(err[0], err[0]) + dot(err[1], err[1])) * rdo_scale;
++}
++
++struct QuantResult
++{
++    float square_error;
++    int encode_cost_early;
++    int block4x2_shifted;
++    int encode_cost_late_bits;
++    int quality_planes;
++};
++
++QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared, float rdo_scale)
++{
++    block4x2_max >>= q;
++
++    uint wave8_num_significants;
++    QuantResult result;
++
++    result.square_error = compute_square_error(v, q, rdo_scale, wave8_num_significants) * inv_quant_squared;
++    result.block4x2_shifted = block4x2_max;
++
++    result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
++    msb -= q;
++
++    result.quality_planes = 0;
++
++    if (msb >= 3)
++    {
++        result.quality_planes = msb - 2;
++        result.encode_cost_early = result.quality_planes + 1;
++        result.block4x2_shifted >>= result.quality_planes;
++    }
++
++    result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
++    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
++    return result;
++}
++
++float load_band_sample(int band, int sy, int sx, int gy, int gx)
++{
++    if (gx >= ubo.level_resolution.x || gy >= ubo.level_resolution.y)
++        return 0.0;
++    VEC2 v = load_shared(uint(sy), uint((sx << 1) + (band & 1)));
++    return float((band & 2) != 0 ? v.y : v.x);
++}
++
++void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
++{
++    bool in_bounds = active_band && all(lessThan(block_index_8x8, ubo.resolution_8x8_blocks));
++
++    float quant_res = ubo.quant_resolution[band];
++    float rdo_scale = ubo.rdo_distortion_scale[band];
++    int blk_offset = ubo.block_offset[band];
++
++    vec4 texels0 = vec4(0.0);
++    vec4 texels1 = vec4(0.0);
++    if (in_bounds)
++    {
++        texels0 = vec4(
++            load_band_sample(band, s_coord.y + 0, s_coord.x + 0, g_coord.y + 0, g_coord.x + 0),
++            load_band_sample(band, s_coord.y + 1, s_coord.x + 0, g_coord.y + 1, g_coord.x + 0),
++            load_band_sample(band, s_coord.y + 0, s_coord.x + 1, g_coord.y + 0, g_coord.x + 1),
++            load_band_sample(band, s_coord.y + 1, s_coord.x + 1, g_coord.y + 1, g_coord.x + 1));
++        texels1 = vec4(
++            load_band_sample(band, s_coord.y + 0, s_coord.x + 2, g_coord.y + 0, g_coord.x + 2),
++            load_band_sample(band, s_coord.y + 1, s_coord.x + 2, g_coord.y + 1, g_coord.x + 2),
++            load_band_sample(band, s_coord.y + 0, s_coord.x + 3, g_coord.y + 0, g_coord.x + 3),
++            load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
++    }
++
++    precise vec4 scaled_texels0 = texels0 * quant_res;
++    precise vec4 scaled_texels1 = texels1 * quant_res;
++    mat2x4 texels = mat2x4(scaled_texels0, scaled_texels1);
++
++    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
++    precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
++    float quant_scale;
++    uint quant_code;
++    compute_quant_scale(max_wave_texels, quant_code, quant_scale);
++    texels *= quant_scale;
++    max_wave_texels *= quant_scale;
++    max_subblock_texel *= quant_scale;
++
++    float overall_quant_scale = quant_res * quant_scale;
++    float inv_quant = 1.0 / overall_quant_scale;
++    float inv_quant_squared = inv_quant * inv_quant;
++    ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
++    ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
++    int max_absolute_value = int(max_wave_texels);
++    int block4x2_max = int(max_subblock_texel);
++
++    uint block_index = uint(blk_offset + block_index_8x8.y * ubo.block_stride + block_index_8x8.x);
++
++    bool has_payload = in_bounds && (max_absolute_value != 0);
++    if (in_bounds && max_absolute_value == 0)
++    {
++        if ((gl_SubgroupInvocationID & 7u) == 0u)
++        {
++            block_meta.meta[block_index] = BlockMeta(0u, 0u);
++            block_stats.stats[block_index].num_planes = 0u;
++            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
++        }
++    }
++
++    int msb = 0;
++    QuantResult result;
++    result.square_error = 0.0;
++    result.encode_cost_early = 0;
++    result.block4x2_shifted = 0;
++    result.encode_cost_late_bits = 0;
++    result.quality_planes = 0;
++    int scan = 0;
++
++    if (has_payload)
++    {
++        msb = findMSB(max_absolute_value);
++        result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared, rdo_scale);
++        scan = scan_clustered8(result.encode_cost_early);
++    }
++
++    uint block_bytes = (has_payload && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
++    uint sg_total = subgroupAdd(block_bytes);
++    uint sg_offset = subgroupExclusiveAdd(block_bytes);
++    uint sg_base = 0u;
++    if (sg_total != 0u && subgroupElect())
++        sg_base = atomicAdd(payload_data.counter, sg_total);
++    sg_base = subgroupBroadcastFirst(sg_base);
++    uint global_offset = subgroupShuffle(sg_base + sg_offset, gl_SubgroupInvocationID | 7u);
++
++    if (!has_payload)
++        return;
++
++    scan -= result.encode_cost_early;
++
++    int quality_planes = result.quality_planes;
++    uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
++    code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
++    uint plane_code = uint(findMSB(result.block4x2_shifted) + 1);
++
++    uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
++    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
++    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
++    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
++    code_word |= merged_plane_code;
++
++    if ((gl_SubgroupInvocationID & 7u) == 0u)
++    {
++        block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
++        block_stats.stats[block_index].num_planes = uint(msb + 1);
++        block_stats.stats[block_index].errors[0] = QuantStats(
++            float16_t(0.0),
++            uint16_t(result.encode_cost_late_bits));
++    }
++
++    for (int q = 1; q <= msb; q++)
++    {
++        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared, rdo_scale);
++        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
++
++        if ((gl_SubgroupInvocationID & 7u) == 0u)
++        {
++            block_stats.stats[block_index].errors[q] = QuantStats(
++                float16_t(min(square_error, 60000.0)),
++                uint16_t(quant_result.encode_cost_late_bits));
++        }
++    }
++
++    float square_error = subgroupClusteredAdd(
++        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * rdo_scale * inv_quant_squared, 8);
++    if ((gl_SubgroupInvocationID & 7u) == 0u)
++        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
++
++    uint byte_offset = uint(scan) + global_offset;
++    bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;
++
++    if (need_sign)
++    {
++        uvec4 s0 = uvec4(lessThan(texels[0], vec4(0.0))) << uvec4(0, 1, 2, 3);
++        uvec4 s1 = uvec4(lessThan(texels[1], vec4(0.0))) << uvec4(4, 5, 6, 7);
++        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
++        payload_data.data[byte_offset++] = uint8_t(s);
++
++        int plane_iterations = quality_planes + int(plane_code);
++        int q = plane_iterations - 1;
++        do
++        {
++            s0 = uvec4(
++                bitfieldExtract(uint(abs_quant_texels0.x), q, 1),
++                bitfieldExtract(uint(abs_quant_texels0.y), q, 1),
++                bitfieldExtract(uint(abs_quant_texels0.z), q, 1),
++                bitfieldExtract(uint(abs_quant_texels0.w), q, 1));
++            s1 = uvec4(
++                bitfieldExtract(uint(abs_quant_texels1.x), q, 1),
++                bitfieldExtract(uint(abs_quant_texels1.y), q, 1),
++                bitfieldExtract(uint(abs_quant_texels1.z), q, 1),
++                bitfieldExtract(uint(abs_quant_texels1.w), q, 1));
++            s0 <<= uvec4(0, 1, 2, 3);
++            s1 <<= uvec4(4, 5, 6, 7);
++            s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
++            payload_data.data[byte_offset++] = uint8_t(s);
++            q--;
++        } while (q >= 0);
++    }
++}
++
++void main()
++{
++    local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
++
++    load_rgb_with_apron();
++
++    barrier();
++
++    // Horizontal transform.
++    forward_transform8x2();
++    forward_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
++
++    barrier();
++
++    // Vertical transform.
++    forward_transform8x2();
++
++    barrier();
++
++    // Store LL0 Y for level 1.
++    {
++        ivec2 local_coord = unswizzle8x8(local_index);
++        for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8)
++        {
++            for (int x = local_coord.x * 2; x < BLOCK_SIZE; x += 16)
++            {
++                VEC2 v0 = load_shared(uint(y), uint(x));
++                ivec2 base_image_coord = ivec2(gl_WorkGroupID.xy) * (BLOCK_SIZE / 2) + ivec2(x >> 1, y);
++                imageStore(uOutputLL, base_image_coord, v0.xxxx);
++            }
++        }
++    }
++
++    uint half_id = local_index >> 5u;
++    uint lane = local_index & 31u;
++    uint block_local_index = lane & 7u;
++    uint bx = (lane >> 3u) & 1u;
++    uint by = (lane >> 4u) & 1u;
++
++    ivec2 local_coord = unswizzle8x8(block_local_index << 3u);
++    ivec2 s_coord = ivec2(int(bx) * 8, int(by) * 8) + local_coord;
++    ivec2 g_coord = ivec2(gl_WorkGroupID.xy) * 16 + s_coord;
++    ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
++
++    // Pass A: band 1 (HL0) on threads 0..31, band 2 (LH0) on threads 32..63.
++    quantize_band(true, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
++
++    // Pass B: band 3 (HH0) on threads 0..31.
++    bool pass_b_active = (half_id == 0u);
++    if (gl_SubgroupSize <= 32u && !pass_b_active)
++        return;
++    quantize_band(pass_b_active, 3, block_index, s_coord, g_coord);
++}
+diff --git a/shaders/slangmosh.json b/shaders/slangmosh.json
+index 337ab83..c851e2c 100644
+--- a/shaders/slangmosh.json
++++ b/shaders/slangmosh.json
+@@ -18,6 +18,15 @@
+ 				{ "define": "FP16", "count": 2, "resolve": true }
+ 			]
+ 		},
++		{
++			"name": "dwt_quant_rgb",
++			"compute": true,
++			"path": "dwt_quant_rgb.comp",
++			"variants": [
++				{ "define": "PRECISION", "count": 3, "resolve": false },
++				{ "define": "FP16", "count": 2, "resolve": true }
++			]
++		},
+ 		{
+ 			"name": "block_packing",
+ 			"compute": true,

@@ -3,7 +3,7 @@ mod dyn_buffer;
 mod record;
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time;
@@ -32,6 +32,9 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 /// and lifecycle commands get a turn. The client is rescheduled explicitly
 /// because its edge-triggered readiness does not fire again for unread data.
 const READ_BUDGET: usize = 256 * 1024;
+/// Reusable socket read buffer size. Avoids zero-filling `client.incoming` on
+/// every `read()` (including trailing `WouldBlock` polls).
+const READ_SCRATCH_SIZE: usize = 16 * 1024;
 
 /// Whether a read error means the client went away rather than misbehaved.
 fn ends_stream(error: &std::io::Error) -> bool {
@@ -145,6 +148,8 @@ struct Client {
 	props: Option<pulse::Props>,
 	incoming: BytesMut,
 	outgoing: BytesMut,
+	/// Reusable serialization scratch buffer for `commands::write_reply`.
+	reply_scratch: Vec<u8>,
 	writable_registered: bool,
 	playback_streams: BTreeMap<u32, PlaybackStream>,
 	record_streams: BTreeMap<u32, record::RecordStream>,
@@ -224,9 +229,15 @@ pub(crate) struct PulseServer {
 	clock: super::interval_timer::IntervalTimer,
 	clock_rate_hz: u32,
 
-	frame_tx: crossbeam_channel::Sender<AudioFrame>,
+	frame_tx: super::AudioFrameSender,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
+	/// Reusable scratch buffer used to drain playback streams while no client
+	/// wants encoded audio (`!demand.wanted()`), avoiding waking `audio-encode`.
+	discard_buf: Vec<f32>,
+	demand: crate::session::stream::MediaDemand,
+	/// Reusable scratch list of client tokens flushed each audio clock tick.
+	flush_tokens: Vec<mio::Token>,
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
@@ -237,6 +248,120 @@ pub(crate) struct PulseServer {
 	microphone_tick: Vec<f32>,
 
 	epoch: time::Instant,
+}
+
+/// Serialize a PulseAudio `Command::Request` directly into `outgoing` as a
+/// fixed 40-byte frame (20-byte descriptor + 4 tag-prefixed big-endian u32s),
+/// avoiding `Cursor`/`TagStructWriter` overhead at 200 Hz.
+fn write_request_message(outgoing: &mut BytesMut, channel: u32, length: u32) {
+	const COMMAND_REQUEST: u32 = 61;
+	let mut buf = [0u8; 40];
+	// Descriptor: length=20, channel=u32::MAX, offset=0, flags=0.
+	buf[0..4].copy_from_slice(&20u32.to_be_bytes());
+	buf[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+	// Tagstruct: U32(Command::Request), U32(seq=u32::MAX), U32(channel), U32(length).
+	buf[20] = b'L';
+	buf[21..25].copy_from_slice(&COMMAND_REQUEST.to_be_bytes());
+	buf[25] = b'L';
+	buf[26..30].copy_from_slice(&u32::MAX.to_be_bytes());
+	buf[30] = b'L';
+	buf[31..35].copy_from_slice(&channel.to_be_bytes());
+	buf[35] = b'L';
+	buf[36..40].copy_from_slice(&length.to_be_bytes());
+	outgoing.extend_from_slice(&buf);
+}
+
+/// Serialize a `PlaybackLatency` reply directly into `outgoing` as a fixed
+/// 103-byte frame, echoing the client's 9-byte tagged `local_time` timeval
+/// without `SystemTime` conversion or scratch-buffer copies.
+#[allow(clippy::too_many_arguments)]
+fn write_playback_latency_reply(
+	outgoing: &mut BytesMut,
+	seq: u32,
+	playing: bool,
+	local_time_tagged: &[u8; 9],
+	remote_time: time::SystemTime,
+	write_offset: i64,
+	read_offset: i64,
+	playing_for: u64,
+) {
+	const COMMAND_REPLY: u32 = 2;
+	const SINK_USEC: u64 = 10_000;
+	let remote = remote_time.duration_since(time::UNIX_EPOCH).unwrap_or_default();
+	let remote_secs = remote.as_secs() as u32;
+	let remote_usecs = remote.subsec_micros();
+
+	let mut buf = [0u8; 103];
+	// Descriptor: length=83, channel=u32::MAX, offset=0, flags=0.
+	buf[0..4].copy_from_slice(&83u32.to_be_bytes());
+	buf[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+	// Command::Reply + seq.
+	buf[20] = b'L';
+	buf[21..25].copy_from_slice(&COMMAND_REPLY.to_be_bytes());
+	buf[25] = b'L';
+	buf[26..30].copy_from_slice(&seq.to_be_bytes());
+	// sink_usec, source_usec (0), playing.
+	buf[30] = b'U';
+	buf[31..39].copy_from_slice(&SINK_USEC.to_be_bytes());
+	buf[39] = b'U';
+	// buf[40..48] is already 0 (source_usec = 0).
+	buf[48] = if playing { b'1' } else { b'0' };
+	// local_time (already 'T' + secs + usecs), remote_time.
+	buf[49..58].copy_from_slice(local_time_tagged);
+	buf[58] = b'T';
+	buf[59..63].copy_from_slice(&remote_secs.to_be_bytes());
+	buf[63..67].copy_from_slice(&remote_usecs.to_be_bytes());
+	// write_offset (i64), read_offset (i64), underrun_for (u64::MAX), playing_for (u64).
+	buf[67] = b'r';
+	buf[68..76].copy_from_slice(&write_offset.to_be_bytes());
+	buf[76] = b'r';
+	buf[77..85].copy_from_slice(&read_offset.to_be_bytes());
+	buf[85] = b'R';
+	buf[86..94].copy_from_slice(&u64::MAX.to_be_bytes());
+	buf[94] = b'R';
+	buf[95..103].copy_from_slice(&playing_for.to_be_bytes());
+	outgoing.extend_from_slice(&buf);
+}
+
+/// Fast path for `Command::GetPlaybackLatency` (24-byte fixed tagstruct),
+/// polled frequently by `winepulse`. Returns `true` when handled directly.
+fn try_handle_get_playback_latency(
+	playback_streams: &BTreeMap<u32, PlaybackStream>,
+	outgoing: &mut BytesMut,
+	payload: &[u8],
+) -> Result<bool, Error> {
+	const COMMAND_GET_PLAYBACK_LATENCY: u32 = 14;
+	if payload.len() != 24 || payload[0] != b'L' || payload[5] != b'L' || payload[10] != b'L' || payload[15] != b'T' {
+		return Ok(false);
+	}
+	let cmd = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+	if cmd != COMMAND_GET_PLAYBACK_LATENCY {
+		return Ok(false);
+	}
+	// The general decoder normalizes a timeval whose microseconds exceed one
+	// second. Let it handle that case rather than echoing a different value.
+	let usecs = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+	if usecs >= 1_000_000 {
+		return Ok(false);
+	}
+	let seq = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+	let channel = u32::from_be_bytes([payload[11], payload[12], payload[13], payload[14]]);
+	if let Some(stream) = playback_streams.get(&channel) {
+		let local_time_tagged: &[u8; 9] = payload[15..24].try_into().unwrap();
+		write_playback_latency_reply(
+			outgoing,
+			seq,
+			matches!(stream.state, StreamState::Playing),
+			local_time_tagged,
+			time::SystemTime::now(),
+			stream.write_offset as i64,
+			stream.read_offset as i64,
+			stream.played_bytes,
+		);
+	} else {
+		pulse::write_error(&mut ClientWriter(outgoing), seq, &pulse::PulseError::NoEntity)?;
+	}
+	Ok(true)
 }
 
 /// Mirrors `pa_memblockq_pop_missing`.
@@ -309,11 +434,12 @@ impl PulseServer {
 		_socket_path: PathBuf,
 		channels: u8,
 		packet_duration_ms: u32,
-		frame_tx: crossbeam_channel::Sender<AudioFrame>,
+		frame_tx: super::AudioFrameSender,
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
 		generation: u64,
+		demand: crate::session::stream::MediaDemand,
 		microphone: Option<MicrophoneFeed>,
 		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	) -> Result<(), Error> {
@@ -403,6 +529,9 @@ impl PulseServer {
 			frame_tx,
 			frame_recycle_rx,
 			spare_frame: None,
+			discard_buf: Vec::new(),
+			demand,
+			flush_tokens: Vec::new(),
 			clients: BTreeMap::new(),
 			server_state: ServerState {
 				server_info,
@@ -540,6 +669,7 @@ impl PulseServer {
 								props: None,
 								incoming: BytesMut::new(),
 								outgoing: BytesMut::new(),
+								reply_scratch: Vec::new(),
 								writable_registered: false,
 								playback_streams: BTreeMap::new(),
 								record_streams: BTreeMap::new(),
@@ -694,7 +824,7 @@ impl PulseServer {
 				// Handle every complete request already buffered.
 				loop {
 					if client.incoming.len() < pulse::DESCRIPTOR_SIZE {
-						read_size = 8192;
+						read_size = READ_SCRATCH_SIZE;
 						break;
 					}
 
@@ -706,18 +836,31 @@ impl PulseServer {
 						return Err(format!("payload too large: {} bytes", desc.length).into());
 					}
 
-					if client.incoming.len() < (desc.length as usize + pulse::DESCRIPTOR_SIZE) {
-						read_size = desc.length as usize + pulse::DESCRIPTOR_SIZE - client.incoming.len();
+					let frame_len = pulse::DESCRIPTOR_SIZE + desc.length as usize;
+					if client.incoming.len() < frame_len {
+						read_size = frame_len - client.incoming.len();
 						break;
 					}
 
-					let _desc_bytes = client.incoming.split_to(pulse::DESCRIPTOR_SIZE);
-					let payload = client.incoming.split_to(desc.length as usize).freeze();
-
+					// Borrow the framed payload in place and `advance()` instead of
+					// `split_to().freeze()` so `client.incoming` stays uniquely owned
+					// and reuses its backing allocation without reallocating.
 					if desc.channel == u32::MAX {
-						let (seq, cmd) =
-							match pulse::Command::read_tag_prefixed(&mut Cursor::new(payload), client.protocol_version)
-							{
+						let handled = try_handle_get_playback_latency(
+							&client.playback_streams,
+							&mut client.outgoing,
+							&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len],
+						)?;
+						if handled {
+							client.incoming.advance(frame_len);
+						} else {
+							let parsed = pulse::Command::read_tag_prefixed(
+								&mut Cursor::new(&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len]),
+								client.protocol_version,
+							);
+							client.incoming.advance(frame_len);
+
+							let (seq, cmd) = match parsed {
 								Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
 									tracing::warn!("Unimplemented PA command: {:?}", cmd);
 									pulse::write_error(
@@ -730,19 +873,28 @@ impl PulseServer {
 								v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
 							};
 
-						match commands::handle_command(client, &mut self.server_state, seq, cmd) {
-							Ok(()) => (),
-							Err(e) => {
-								let _ = pulse::write_error(
-									&mut ClientWriter(&mut client.outgoing),
-									seq,
-									&pulse::PulseError::Internal,
-								);
-								return Err(e);
-							},
+							match commands::handle_command(client, &mut self.server_state, seq, cmd) {
+								Ok(()) => (),
+								Err(e) => {
+									let _ = pulse::write_error(
+										&mut ClientWriter(&mut client.outgoing),
+										seq,
+										&pulse::PulseError::Internal,
+									);
+									return Err(e);
+								},
+							}
 						}
 					} else {
-						commands::handle_stream_write(client, desc, &payload)?;
+						let write_result = commands::handle_stream_write(
+							&mut client.playback_streams,
+							&mut client.outgoing,
+							client.protocol_version,
+							desc,
+							&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len],
+						);
+						client.incoming.advance(frame_len);
+						write_result?;
 					}
 
 					// Replies a client does not read are bounded while it is being
@@ -759,27 +911,33 @@ impl PulseServer {
 				if budget == 0 {
 					return Ok(Received::Budget);
 				}
-				let size = read_size.min(budget);
-				let off = client.incoming.len();
-				client.incoming.resize(off + size, 0);
-				let n = match client.socket.read(&mut client.incoming[off..]) {
-					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						client.incoming.truncate(off);
-						return Ok(Received::Drained);
+				let size = read_size.min(budget).min(READ_SCRATCH_SIZE);
+				if client.incoming.is_empty() {
+					// Reclaim any leading advanced prefix before reserving so
+					// the backing buffer is reused without shifting or growing.
+					client.incoming.clear();
+				}
+				client.incoming.reserve(size);
+				let old_len = client.incoming.len();
+				let spare = &mut client.incoming.spare_capacity_mut()[..size];
+				let n = match rustix::io::read(&client.socket, spare) {
+					Ok((init, _)) => init.len(),
+					Err(errno) => {
+						let e = std::io::Error::from(errno);
+						if e.kind() == std::io::ErrorKind::WouldBlock {
+							return Ok(Received::Drained);
+						}
+						if e.kind() == std::io::ErrorKind::Interrupted {
+							continue;
+						}
+						// The peer closed with unread replies queued: an ordinary
+						// disconnect, ended like EOF rather than reported as an error.
+						if ends_stream(&e) {
+							return Ok(Received::Closed);
+						}
+						return Err(format!("recv error: {e}").into());
 					},
-					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-						client.incoming.truncate(off);
-						continue;
-					},
-					// The peer closed with unread replies queued: an ordinary
-					// disconnect, ended like EOF rather than reported as an error.
-					Err(e) if ends_stream(&e) => {
-						client.incoming.truncate(off);
-						return Ok(Received::Closed);
-					},
-					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
-				client.incoming.truncate(off + n);
 				if n == 0 {
 					if !client.incoming.is_empty() {
 						tracing::debug!(
@@ -789,6 +947,9 @@ impl PulseServer {
 					}
 					return Ok(Received::Closed);
 				}
+				// SAFETY: `rustix::io::read` initialized the first `n` bytes of
+				// `spare` (`n <= size <= spare_capacity_mut().len()`).
+				unsafe { client.incoming.set_len(old_len + n) };
 				budget -= n;
 			}
 		})();
@@ -803,51 +964,47 @@ impl PulseServer {
 	/// Flush a client's pending outgoing data, managing `WRITABLE` interest and
 	/// dropping clients that are stuck or whose socket has failed.
 	fn flush_client(&mut self, client_token: mio::Token) {
-		let remove = {
-			let client = match self.clients.get_mut(&client_token) {
-				Some(client) => client,
-				None => return,
-			};
-
-			if client.outgoing.len() > MAX_OUTGOING_BUFFER {
-				tracing::warn!(
-					"PulseAudio client {} is stuck (outgoing buffer {} B exceeds cap), dropping",
-					client.id,
-					MAX_OUTGOING_BUFFER,
-				);
-				true
-			} else {
-				match client.flush() {
-					FlushResult::Done => {
-						if client.writable_registered {
-							client.writable_registered = false;
-							let _ = self.poll.registry().reregister(
-								&mut client.socket,
-								client_token,
-								mio::Interest::READABLE,
-							);
-						}
-						false
-					},
-					FlushResult::Blocked => {
-						if !client.writable_registered {
-							client.writable_registered = true;
-							let _ = self.poll.registry().reregister(
-								&mut client.socket,
-								client_token,
-								mio::Interest::READABLE | mio::Interest::WRITABLE,
-							);
-						}
-						false
-					},
-					FlushResult::Dead => true,
-				}
-			}
+		let Some(client) = self.clients.get_mut(&client_token) else {
+			return;
 		};
-
+		let remove = Self::flush_client_state(self.poll.registry(), client_token, client);
 		if remove && let Some(mut client) = self.clients.remove(&client_token) {
 			tracing::debug!("PulseAudio client disconnected (id={})", client.id);
 			let _ = self.poll.registry().deregister(&mut client.socket);
+		}
+	}
+
+	/// Returns true when the client must be removed after this borrow ends.
+	fn flush_client_state(registry: &mio::Registry, client_token: mio::Token, client: &mut Client) -> bool {
+		if client.outgoing.len() > MAX_OUTGOING_BUFFER {
+			tracing::warn!(
+				"PulseAudio client {} is stuck (outgoing buffer {} B exceeds cap), dropping",
+				client.id,
+				MAX_OUTGOING_BUFFER,
+			);
+			true
+		} else {
+			match client.flush() {
+				FlushResult::Done => {
+					if client.writable_registered {
+						client.writable_registered = false;
+						let _ = registry.reregister(&mut client.socket, client_token, mio::Interest::READABLE);
+					}
+					false
+				},
+				FlushResult::Blocked => {
+					if !client.writable_registered {
+						client.writable_registered = true;
+						let _ = registry.reregister(
+							&mut client.socket,
+							client_token,
+							mio::Interest::READABLE | mio::Interest::WRITABLE,
+						);
+					}
+					false
+				},
+				FlushResult::Dead => true,
+			}
 		}
 	}
 
@@ -855,31 +1012,43 @@ impl PulseServer {
 		let capture_ts = self.epoch.elapsed().as_millis() as u64;
 		let channels = self.server_state.capture_channels as u32;
 		let num_frames = CAPTURE_SAMPLE_RATE / self.clock_rate_hz;
-		let encode_len = num_frames * channels;
+		let encode_len = (num_frames * channels) as usize;
+		let demand_wanted = self.demand.wanted();
 
-		let mut frame = match self.frame_recycle_rx.try_recv() {
-			Ok(mut frame) => {
-				frame.buf.resize(encode_len as usize, 0.0);
-				frame.buf.fill(0.0);
-				frame
-			},
-			Err(crossbeam_channel::TryRecvError::Empty) => {
-				if let Some(mut frame) = self.spare_frame.take() {
-					frame.buf.resize(encode_len as usize, 0.0);
-					frame.buf.fill(0.0);
+		let mut frame = if demand_wanted {
+			let frame = match self.frame_recycle_rx.try_recv() {
+				Ok(mut frame) => {
+					frame.buf.resize(encode_len, 0.0);
 					frame
-				} else {
-					// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
-					// deadlocking the encoder which is blocked on frame_rx.recv().
-					AudioFrame {
-						buf: vec![0.0; encode_len as usize],
-						generation: self.generation,
-						capture_ts_ms: 0,
+				},
+				Err(crossbeam_channel::TryRecvError::Empty) => {
+					if let Some(mut frame) = self.spare_frame.take() {
+						frame.buf.resize(encode_len, 0.0);
+						frame
+					} else {
+						// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
+						// deadlocking the encoder which is blocked on frame_rx.recv().
+						AudioFrame {
+							buf: vec![0.0; encode_len],
+							generation: self.generation,
+							capture_ts_ms: 0,
+						}
 					}
-				}
-			},
-			Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+				},
+				Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+			};
+			Some(frame)
+		} else {
+			if self.discard_buf.len() != encode_len {
+				self.discard_buf.resize(encode_len, 0.0);
+			}
+			None
 		};
+		let mix_buf: &mut [f32] = match frame.as_mut() {
+			Some(frame) => &mut frame.buf,
+			None => &mut self.discard_buf,
+		};
+		let mut mixed_any = false;
 
 		for client in self.clients.values_mut() {
 			for (id, stream) in client.playback_streams.iter_mut() {
@@ -895,9 +1064,10 @@ impl PulseServer {
 					};
 					// A draining stream plays whatever is left, padded with silence.
 					let draining = !stream.drains.is_empty();
-					let drained = stream
-						.buffer
-						.drain_and_mix(num_frames as usize, &mut frame.buf, volume, draining);
+					let drained =
+						stream
+							.buffer
+							.drain_and_mix(num_frames as usize, mix_buf, volume, draining, !mixed_any);
 
 					if !drained {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
@@ -920,6 +1090,7 @@ impl PulseServer {
 						stream.prebuf_force();
 						// Fall through to REQUEST phase — do NOT continue.
 					} else {
+						mixed_any = true;
 						stream.underrun = false;
 						// Successful drain: accumulate demand.
 						// Mirrors pa_memblockq::read_index_changed → missing += delta.
@@ -957,49 +1128,59 @@ impl PulseServer {
 					let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
 					let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf);
 					if req > 0 {
-						pulse::write_command_message(
-							&mut ClientWriter(&mut client.outgoing),
-							u32::MAX,
-							&pulse::Command::Request(pulse::Request {
-								channel: *id,
-								length: req as u32,
-							}),
-							client.protocol_version,
-						)?;
+						write_request_message(&mut client.outgoing, *id, req as u32);
 					}
 				}
 			}
 		}
 
+		if !mixed_any {
+			mix_buf.fill(0.0);
+		}
+
 		self.record_tick(num_frames as usize)?;
 
-		// Flush pending output for all clients. WouldBlock is handled gracefully
-		// (buffered + WRITABLE interest); a stuck client is dropped, never the
-		// whole server.
-		let tokens: Vec<mio::Token> = self.clients.keys().copied().collect();
-		for token in tokens {
-			self.flush_client(token);
-		}
-
-		// Apply sink-level volume.
-		if self.server_state.sink_muted {
-			frame.buf.fill(0.0);
-		} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
-			let vol = &self.server_state.sink_volume;
-			for (i, sample) in frame.buf.iter_mut().enumerate() {
-				*sample *= vol[i % vol.len()];
+		// Flush pending output directly in one pass, collecting only dead or
+		// over-buffered clients to drop afterwards.
+		let mut dead = std::mem::take(&mut self.flush_tokens);
+		dead.clear();
+		for (&token, client) in self.clients.iter_mut() {
+			if client.outgoing.is_empty() {
+				continue;
+			}
+			if Self::flush_client_state(self.poll.registry(), token, client) {
+				dead.push(token);
 			}
 		}
+		for &token in &dead {
+			if let Some(mut client) = self.clients.remove(&token) {
+				tracing::debug!("PulseAudio client disconnected (id={})", client.id);
+				let _ = self.poll.registry().deregister(&mut client.socket);
+			}
+		}
+		self.flush_tokens = dead;
 
-		frame.capture_ts_ms = capture_ts;
-		frame.generation = self.generation;
-		match self.frame_tx.try_send(frame) {
-			Ok(()) => {},
-			Err(crossbeam_channel::TrySendError::Full(frame)) => {
-				// Encoder is behind; stash the frame so we don't lose the allocation.
-				self.spare_frame = Some(frame);
-			},
-			Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+		if let Some(mut frame) = frame {
+			// Apply sink-level volume.
+			if self.server_state.sink_muted {
+				frame.buf.fill(0.0);
+			} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
+				let vol = &self.server_state.sink_volume;
+				for (i, sample) in frame.buf.iter_mut().enumerate() {
+					*sample *= vol[i % vol.len()];
+				}
+			}
+
+			frame.capture_ts_ms = capture_ts;
+			frame.generation = self.generation;
+			match self.frame_tx.try_send(frame) {
+				Ok(()) => {},
+				Err(crossbeam_channel::TrySendError::Full(frame)) => {
+					// Encoder is behind; stash the frame so we don't lose the allocation.
+					self.spare_frame = Some(frame);
+				},
+				Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+			}
 		}
 
 		Ok(())
@@ -1044,7 +1225,7 @@ mod epoch_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
 		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
 		let (commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1058,6 +1239,7 @@ mod epoch_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			None,
 			Default::default(),
 		)
@@ -1111,6 +1293,49 @@ mod epoch_tests {
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		stop.wait_shutdown_complete().await;
 	}
+
+	#[tokio::test]
+	async fn pulse_skips_encoder_frames_when_media_demand_is_off() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("native");
+		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
+		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
+		let (_commands, command_rx) = crossbeam_channel::unbounded();
+		let stop = ShutdownManager::new();
+		let demand = crate::session::stream::MediaDemand::new();
+		demand.set(false);
+		PulseServer::spawn(
+			listener,
+			path,
+			2,
+			5,
+			frame_tx,
+			recycle_rx,
+			stop.clone(),
+			command_rx,
+			1,
+			demand.clone(),
+			None,
+			Default::default(),
+		)
+		.unwrap();
+		// Several 5 ms ticks pass with demand off: nothing should be pushed to the encoder.
+		let rx = frame_rx.clone();
+		let skipped = tokio::task::spawn_blocking(move || rx.recv_timeout(time::Duration::from_millis(35)))
+			.await
+			.unwrap();
+		assert!(matches!(skipped, Err(crossbeam_channel::RecvTimeoutError::Timeout)));
+		// Turning demand back on immediately resumes encoder frame delivery.
+		demand.set(true);
+		let frame = tokio::task::spawn_blocking(move || frame_rx.recv_timeout(time::Duration::from_secs(1)))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.buf.len(), 48 * 5 * 2);
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
 }
 
 /// Review 2026-10-05 STAB-006: a client's end of stream and a client that never
@@ -1125,7 +1350,7 @@ mod receive_tests {
 	struct Server {
 		_dir: tempfile::TempDir,
 		path: PathBuf,
-		frames: crossbeam_channel::Receiver<AudioFrame>,
+		frames: super::super::AudioFrameReceiver,
 		_recycle: crossbeam_channel::Sender<AudioFrame>,
 		commands: crossbeam_channel::Sender<PulseReconfigure>,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -1137,7 +1362,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -1151,6 +1376,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -1514,7 +1740,7 @@ mod receive_tests {
 			}
 		});
 
-		let audible = |generation: u64, frames: crossbeam_channel::Receiver<AudioFrame>| {
+		let audible = |generation: u64, frames: super::super::AudioFrameReceiver| {
 			let deadline = time::Instant::now() + time::Duration::from_secs(1);
 			while let Some(left) = deadline.checked_duration_since(time::Instant::now()) {
 				match frames.recv_timeout(left) {
@@ -1855,7 +2081,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (_commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -1869,6 +2095,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -1984,7 +2211,7 @@ mod receive_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frames) = crossbeam_channel::bounded(3);
+		let (frame_tx, frames) = super::super::audio_frame_channel(3);
 		let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 		let (_commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1999,6 +2226,7 @@ mod receive_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			Some(feed.clone()),
 			Default::default(),
 		)
@@ -2166,5 +2394,100 @@ mod receive_tests {
 
 		assert!(server.stop().await, "stop after the clients");
 		drain.join().unwrap();
+	}
+
+	#[test]
+	fn write_request_message_matches_reference() {
+		for version in [16u16, 26, 30, pulse::MAX_VERSION] {
+			for (channel, length) in [(0u32, 1920u32), (1, 3840), (7, 65536)] {
+				let mut expected = BytesMut::new();
+				pulse::write_command_message(
+					&mut ClientWriter(&mut expected),
+					u32::MAX,
+					&pulse::Command::Request(pulse::Request { channel, length }),
+					version,
+				)
+				.unwrap();
+				let mut actual = BytesMut::new();
+				write_request_message(&mut actual, channel, length);
+				assert_eq!(actual, expected, "version={version} channel={channel} length={length}");
+			}
+		}
+	}
+
+	#[test]
+	fn write_playback_latency_reply_matches_reference() {
+		let local_time = time::UNIX_EPOCH + time::Duration::new(1_700_000_123, 456_789_000);
+		let remote_time = time::UNIX_EPOCH + time::Duration::new(1_700_000_124, 123_456_000);
+		let mut local_tagged = [0u8; 9];
+		local_tagged[0] = b'T';
+		local_tagged[1..5].copy_from_slice(&1_700_000_123u32.to_be_bytes());
+		local_tagged[5..9].copy_from_slice(&456_789u32.to_be_bytes());
+
+		for version in [16u16, 26, 30, pulse::MAX_VERSION] {
+			for playing in [false, true] {
+				let reply = pulse::PlaybackLatency {
+					sink_usec: 10_000,
+					source_usec: 0,
+					playing,
+					local_time,
+					remote_time,
+					write_offset: 123_456,
+					read_offset: 98_765,
+					underrun_for: u64::MAX,
+					playing_for: 777_888,
+				};
+				let mut expected_vec = Vec::new();
+				let len = pulse::encode_reply_message(&mut expected_vec, 42, &reply, version).unwrap();
+				let mut actual = BytesMut::new();
+				write_playback_latency_reply(
+					&mut actual,
+					42,
+					playing,
+					&local_tagged,
+					remote_time,
+					123_456,
+					98_765,
+					777_888,
+				);
+				assert_eq!(
+					actual.as_ref(),
+					&expected_vec[..len],
+					"version={version} playing={playing}"
+				);
+			}
+		}
+
+		// Also verify the incoming GetPlaybackLatency wire format matches our 24-byte matcher.
+		let mut encoded_req = BytesMut::new();
+		pulse::write_command_message(
+			&mut ClientWriter(&mut encoded_req),
+			99,
+			&pulse::Command::GetPlaybackLatency(pulse::LatencyParams {
+				channel: 3,
+				now: local_time,
+			}),
+			pulse::MAX_VERSION,
+		)
+		.unwrap();
+		let payload = &encoded_req[pulse::DESCRIPTOR_SIZE..];
+		assert_eq!(payload.len(), 24);
+		assert_eq!(payload[0], b'L');
+		assert_eq!(u32::from_be_bytes(payload[1..5].try_into().unwrap()), 14);
+		assert_eq!(u32::from_be_bytes(payload[6..10].try_into().unwrap()), 99);
+		assert_eq!(u32::from_be_bytes(payload[11..15].try_into().unwrap()), 3);
+		assert_eq!(&payload[15..24], &local_tagged);
+		let mut outgoing = BytesMut::new();
+		assert!(try_handle_get_playback_latency(&BTreeMap::new(), &mut outgoing, payload).unwrap());
+		let (seq, response) = pulse::read_command_message(&mut Cursor::new(&outgoing), pulse::MAX_VERSION).unwrap();
+		assert_eq!(seq, 99);
+		assert!(matches!(response, pulse::Command::Error(pulse::PulseError::NoEntity)));
+
+		// A noncanonical timeval must use the normal parser, which normalizes it.
+		let mut noncanonical = payload.to_vec();
+		noncanonical[20..24].copy_from_slice(&1_000_001u32.to_be_bytes());
+		outgoing.clear();
+		assert!(!try_handle_get_playback_latency(&BTreeMap::new(), &mut outgoing, &noncanonical).unwrap());
+		assert!(outgoing.is_empty());
 	}
 }

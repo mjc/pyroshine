@@ -334,7 +334,9 @@ pub(crate) struct ExportedFrame {
 	#[cfg_attr(not(test), allow(dead_code))]
 	source: SourceLease,
 	/// Per-plane DMA-BUF metadata. Descriptors are owned by `source`.
-	planes: Vec<ExportedPlane>,
+	planes: [ExportedPlane; 4],
+	plane_count: u8,
+	plane_overflow: Vec<ExportedPlane>,
 	/// Admission remains occupied until downstream is ready for another frame.
 	pub capture_credit: Option<super::admission::CaptureCredit>,
 	/// DRM format (e.g. Argb8888, Abgr2101010).
@@ -413,20 +415,33 @@ impl ExportedFrame {
 		color_space: FrameColorSpace,
 		hdr_metadata: Option<HdrMetadata>,
 	) -> Self {
-		let planes = dmabuf
-			.handles()
-			.zip(dmabuf.offsets())
-			.zip(dmabuf.strides())
-			.map(|((handle, offset), stride)| ExportedPlane {
+		let empty_plane = ExportedPlane {
+			fd: -1,
+			offset: 0,
+			stride: 0,
+		};
+		let mut planes = [empty_plane; 4];
+		let mut plane_count = 0usize;
+		let mut plane_overflow = Vec::new();
+		for ((handle, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()) {
+			let plane = ExportedPlane {
 				fd: handle.as_fd().as_raw_fd(),
 				offset,
 				stride,
-			})
-			.collect();
+			};
+			if let Some(inline) = planes.get_mut(plane_count) {
+				*inline = plane;
+			} else {
+				plane_overflow.push(plane);
+			}
+			plane_count += 1;
+		}
 		let created_at = Instant::now();
 		Self {
 			source: SourceLease(Some(dmabuf.clone())),
 			planes,
+			plane_count: plane_count.min(4) as u8,
+			plane_overflow,
 			capture_credit: None,
 			format: dmabuf.format().code as u32,
 			modifier: Into::<u64>::into(dmabuf.format().modifier),
@@ -508,14 +523,10 @@ impl ExportedFrame {
 
 	/// The frame's planes, with descriptors borrowed from its source lease.
 	pub(crate) fn planes(&self) -> impl ExactSizeIterator<Item = SourcePlane<'_>> + '_ {
-		self.planes.iter().map(|plane| SourcePlane {
-			// SAFETY: `plane.fd` is a descriptor of `self.source`, which owns it
-			// (Arc<OwnedFd>) and is neither mutated nor dropped while `self` is
-			// borrowed, so it stays open for the returned lifetime.
-			fd: unsafe { BorrowedFd::borrow_raw(plane.fd) },
-			offset: plane.offset,
-			stride: plane.stride,
-		})
+		PlanesIter {
+			inline: self.planes[..self.plane_count as usize].iter(),
+			overflow: self.plane_overflow.iter(),
+		}
 	}
 
 	/// An additional owner of the source buffer. Production consumers do not
@@ -538,7 +549,13 @@ impl ExportedFrame {
 		let created_at = Instant::now();
 		Self {
 			source: SourceLease(None),
-			planes: Vec::new(),
+			planes: [ExportedPlane {
+				fd: -1,
+				offset: 0,
+				stride: 0,
+			}; 4],
+			plane_count: 0,
+			plane_overflow: Vec::new(),
 			capture_credit: None,
 			format: 0,
 			modifier: 0,
@@ -559,6 +576,33 @@ impl ExportedFrame {
 		}
 	}
 }
+
+struct PlanesIter<'frame> {
+	inline: std::slice::Iter<'frame, ExportedPlane>,
+	overflow: std::slice::Iter<'frame, ExportedPlane>,
+}
+
+impl<'frame> Iterator for PlanesIter<'frame> {
+	type Item = SourcePlane<'frame>;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		let plane = self.inline.next().or_else(|| self.overflow.next())?;
+		Some(SourcePlane {
+			// SAFETY: `plane.fd` is a descriptor of the frame's source lease,
+			// which stays borrowed for `'frame` while this iterator exists.
+			fd: unsafe { BorrowedFd::borrow_raw(plane.fd) },
+			offset: plane.offset,
+			stride: plane.stride,
+		})
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		let len = self.inline.len() + self.overflow.len();
+		(len, Some(len))
+	}
+}
+
+impl ExactSizeIterator for PlanesIter<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -676,6 +720,7 @@ mod tests {
 			None,
 		);
 		let raw = frame.planes().next().unwrap().fd.as_raw_fd();
+		assert_eq!(frame.planes().len(), 1);
 		// The compositor's last reference goes away (thread exit / pool retire).
 		drop(pool_buffer);
 		// Churn descriptors: a closed number would be handed out again here.

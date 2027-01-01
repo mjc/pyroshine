@@ -36,7 +36,9 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::xdg_activation::{
 	XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
-use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::wayland::xwayland_shell::{
+	XWAYLAND_SHELL_ROLE, XWaylandShellCachedState, XWaylandShellHandler, XWaylandShellState,
+};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
 
@@ -423,6 +425,28 @@ impl ShmHandler for MoonshineCompositor {
 
 // -- Compositor Handler --
 
+// xwayland_surface_v1.set_serial is a one-time request per wl_surface.
+// Smithay 0ff0098 copies it into current state but also leaves it pending,
+// registering another destruction hook on every subsequent buffer commit.
+// Keep the applied serial for X11Relatable even when a later commit merges
+// an empty pending state. The XWM's lookup for a late X11 message stays intact.
+struct XWaylandSerial(u64);
+
+fn finish_xwayland_serial(
+	cache: &mut smithay::wayland::compositor::CachedState<XWaylandShellCachedState>,
+	data: &smithay::utils::user_data::UserDataMap,
+) {
+	if let Some(serial) = cache.current().serial {
+		data.get_or_insert(|| XWaylandSerial(serial));
+		// A blocked commit can still be waiting for its buffer fence.
+		if cache.pending().serial == Some(serial) {
+			cache.pending().serial = None;
+		}
+	} else if let Some(serial) = data.get::<XWaylandSerial>() {
+		cache.current().serial = Some(serial.0);
+	}
+}
+
 /// Whether this commit applies a new or removed buffer anywhere in the
 /// surface tree (including synchronized subsurfaces applied with their
 /// parent). Must run before `on_commit_buffer_handler` consumes the buffers.
@@ -527,8 +551,18 @@ impl CompositorHandler for MoonshineCompositor {
 	}
 
 	fn commit(&mut self, surface: &WlSurface) {
+		smithay::wayland::compositor::with_states(surface, |states| {
+			if states.role == Some(XWAYLAND_SHELL_ROLE) {
+				finish_xwayland_serial(
+					&mut states.cached_state.get::<XWaylandShellCachedState>(),
+					&states.data_map,
+				);
+			}
+		});
+
 		// Mark the screen as dirty so the next timer tick renders and sends a frame.
 		self.screen_dirty = true;
+		self.callbacks_pending = true;
 		self.commit_generation = self.commit_generation.wrapping_add(1);
 		// Commits are applied once their buffer is readable (`latch_when_ready`),
 		// so this is the moment new content became presentable. Only a new (or
@@ -640,7 +674,13 @@ impl CompositorHandler for MoonshineCompositor {
 
 	fn destroyed(&mut self, surface: &WlSurface) {
 		tracing::debug!(surface_id = ?surface.id(), "surface destroyed");
-		self.popups.cleanup();
+		if self.has_popups {
+			self.popups.cleanup();
+			self.has_popups = self.space.elements().any(|w| {
+				w.wl_surface()
+					.is_some_and(|s| smithay::desktop::PopupManager::popups_for_surface(&s).next().is_some())
+			});
+		}
 		self.screen_dirty = true;
 		if self.cursor.surface_destroyed(surface) {
 			tracing::debug!(
@@ -656,6 +696,9 @@ impl CompositorHandler for MoonshineCompositor {
 
 impl MoonshineCompositor {
 	fn popups_commit(&mut self, surface: &WlSurface) {
+		if !self.has_popups {
+			return;
+		}
 		self.popups.commit(surface);
 		if let Some(smithay::desktop::PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
 			&& !popup.is_initial_configure_sent()
@@ -689,9 +732,15 @@ impl MoonshineCompositor {
 
 	/// The output rectangle, which every fullscreen window is held at.
 	pub(crate) fn output_rect(&self) -> Rectangle<i32, Logical> {
-		self.space
+		self.cached_output_rect
+	}
+
+	/// Recompute [`Self::cached_output_rect`] after changing output mode or scale.
+	pub(super) fn refresh_output_rect(&mut self) {
+		self.cached_output_rect = self
+			.space
 			.output_geometry(&self.output)
-			.unwrap_or_else(|| Rectangle::new((0, 0).into(), (self.width as i32, self.height as i32).into()))
+			.unwrap_or_else(|| Rectangle::new((0, 0).into(), (self.width as i32, self.height as i32).into()));
 	}
 
 	/// Helper to read an X11 window property via `X11Focus`, returning a
@@ -2213,6 +2262,7 @@ impl MoonshineCompositor {
 		}
 		self.output
 			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
+		self.refresh_output_rect();
 		self.damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output);
 		self.screen_dirty = true;
 		tracing::info!(
@@ -2360,6 +2410,7 @@ impl XdgShellHandler for MoonshineCompositor {
 
 		let window = Window::new_wayland_window(surface);
 		self.space.map_element(window.clone(), (0, 0), false);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions. A native Wayland
 		// toplevel is mapped and opaque by definition; the X11-only
@@ -2465,8 +2516,9 @@ impl XdgShellHandler for MoonshineCompositor {
 
 	fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
 		surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
-		if let Err(error) = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
-			tracing::debug!(?error, "Unable to track popup");
+		match self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface)) {
+			Ok(()) => self.has_popups = true,
+			Err(error) => tracing::debug!(?error, "Unable to track popup"),
 		}
 		self.screen_dirty = true;
 	}
@@ -3010,6 +3062,7 @@ impl XwmHandler for MoonshineCompositor {
 		}
 		let win = Window::new_x11_window(window.clone());
 		self.space.map_element(win.clone(), (0, 0), true);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions.
 		let mut meta = self.x11_surface_metadata(&window);
@@ -3067,6 +3120,7 @@ impl XwmHandler for MoonshineCompositor {
 		// _NET_WM_STATE_FOCUSED.  Wine uses that property to determine
 		// the foreground window and only delivers input to it.
 		self.space.map_element(win.clone(), location, false);
+		self.callbacks_pending = true;
 
 		// Store metadata for focus priority decisions (override-redirect
 		// windows like dropdowns/menus are tracked but deprioritized).
@@ -3283,6 +3337,35 @@ impl XwmHandler for MoonshineCompositor {
 #[cfg(test)]
 mod tests {
 	use super::OutputSizeNudge;
+
+	#[test]
+	fn xwayland_serial_is_consumed_once_and_stays_available_for_window_matching() {
+		use smithay::reexports::wayland_server::Display;
+		use smithay::wayland::compositor::{Cacheable, CachedState};
+
+		let display = Display::<()>::new().unwrap();
+		let handle = display.handle();
+		for serial in [1, u64::MAX] {
+			let data = smithay::utils::user_data::UserDataMap::new();
+			let mut cache = CachedState::<super::XWaylandShellCachedState>::default();
+			cache.pending().serial = Some(serial);
+			// An older commit finishes while the one carrying the serial is blocked.
+			super::finish_xwayland_serial(&mut cache, &data);
+			assert_eq!(cache.pending().serial, Some(serial));
+			assert_eq!(cache.current().serial, None);
+			let mut requests = 0;
+			for _ in 0..10_000 {
+				if cache.pending().serial.is_some() {
+					requests += 1;
+				}
+				let committed = cache.pending().commit(&handle);
+				committed.merge_into(cache.current(), &handle);
+				super::finish_xwayland_serial(&mut cache, &data);
+				assert_eq!(cache.current().serial, Some(serial));
+			}
+			assert_eq!(requests, 1);
+		}
+	}
 
 	#[test]
 	fn smaller_native_toplevels_are_centered_and_larger_ones_stay_at_the_origin() {

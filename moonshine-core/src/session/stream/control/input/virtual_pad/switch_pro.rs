@@ -274,14 +274,15 @@ impl Profile for SwitchPro {
 		}
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
-		let mut report = vec![0u8; REPORT_SIZE];
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
+		let report = &mut out[..REPORT_SIZE];
+		report.fill(0);
 		report[0] = FULL_REPORT;
-		self.write_state(&mut report, state);
+		self.write_state(report, state);
 		for offset in [13, 25, 37] {
 			write_imu_sample(&mut report[offset..offset + 12], state);
 		}
-		report
+		REPORT_SIZE
 	}
 
 	fn output_report(&mut self, report: &[u8], state: &PadState, reaction: &mut Reaction) {

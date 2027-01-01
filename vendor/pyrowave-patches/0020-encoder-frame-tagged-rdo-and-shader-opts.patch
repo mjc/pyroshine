@@ -1,0 +1,1003 @@
+From 013a5b7622a6e3f8dc0b3113a2804c6eb584660d Mon Sep 17 00:00:00 2001
+From: Pyroshine <pyroshine@local>
+Date: Mon, 14 Dec 2026 21:47:23 -0700
+Subject: [PATCH] encoder: frame-tagged RDO buckets and DWT/analyze/packing
+ shader optimizations
+
+Version-tag RDOperation entries in bucket_buffer with a 24-bit monotonic
+frame epoch so only the 8 KiB header + bucket totals are cleared per frame
+instead of the full 16 MiB (4:2:0) or 32 MiB (4:4:4) RDO operation table
+(falling back to a full clear on creation and 24-bit wrap).
+
+Optimize the encoder compute shaders while keeping decoded output
+bit-exact:
+- dwt_quant / dwt_quant_rgb: skip compute_quant_scale and reciprocal for
+  zero blocks (< 1.0), skip square-error evaluation at q=0, replace FP
+  ldexp/floor/trunc in the q=1..msb loop with integer shifts on
+  abs_quant_texels, compute sign_byte early to free 8 live VGPRs, pack
+  early-cost + significant count into one subgroupClusteredAdd, and
+  specialize non-unit range_scale in dwt_quant_rgb.
+- analyze_rate_control: early-return empty 32x32 blocks via subgroupMax,
+  bound the quant-level loop by max_planes, skip global loads for empty
+  8x8 blocks, and hoist invariant storage-buffer binds out of the dispatch
+  loop.
+- block_packing: aggregate bitstream_payload_counter atomicAdd per
+  subgroup, skip empty workgroups, zero-initialize only used
+  shared_sign_bank words, and register-pack sign bits in append_sign_plane
+  to replace per-bit atomicAnd+atomicOr with word-crossing atomicOr.
+---
+ pyrowave_encoder.cpp              |  54 +++++---
+ shaders/analyze_rate_control.comp |  36 +++---
+ shaders/block_packing.comp        |  71 ++++++-----
+ shaders/dwt_quant.comp            | 197 ++++++++++++++---------------
+ shaders/dwt_quant_rgb.comp        | 202 +++++++++++++++---------------
+ shaders/resolve_rate_control.comp |   7 +-
+ 6 files changed, 297 insertions(+), 270 deletions(-)
+
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index aa3335b..54470bb 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -93,6 +93,7 @@ struct AnalyzeRateControlPushData
+ 	uint32_t total_wg_count;
+ 	uint32_t num_blocks_aligned;
+ 	uint32_t block_index_shamt;
++	uint32_t frame_tag;
+ };
+ 
+ struct RDOperation
+@@ -141,6 +142,9 @@ struct Encoder::Impl final : public WaveletBuffers
+ 	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
+ 
+ 	uint32_t sequence_count = 0;
++	uint32_t rdo_epoch = 0;
++	bool bucket_buffer_cleared = false;
++	void clear_encode_buffers(CommandBuffer &cmd);
+ };
+ 
+ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
+@@ -244,6 +248,7 @@ void Encoder::Impl::init_block_meta()
+ 	             BlockSpaceSubdivision * sizeof(RDOperation);
+ 	bucket_buffer = device->create_buffer(info);
+ 	device->set_name(*bucket_buffer, "bucket-buffer");
++	bucket_buffer_cleared = false;
+ }
+ 
+ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+@@ -358,10 +363,12 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 	{
+ 		uint32_t target_payload_size;
+ 		uint32_t num_blocks_per_subdivision;
++		uint32_t frame_tag;
+ 	} push = {};
+ 
+ 	push.target_payload_size = target_payload_size / sizeof(uint32_t);
+ 	push.num_blocks_per_subdivision = compute_block_count_per_subdivision(block_count_32x32);
++	push.frame_tag = rdo_epoch << 8u;
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.set_storage_buffer(0, 1, *quant_buffer);
+@@ -382,6 +389,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	PYROWAVE_BEGIN_REGION(cmd, "DWT analyze");
+ 	cmd.set_program(shaders.analyze_rate_control);
++	cmd.set_storage_buffer(0, 0, *bucket_buffer);
++	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+ 	{
+@@ -422,12 +431,9 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 				push.total_wg_count = block_count_32x32;
+ 				push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
+ 				push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
++				push.frame_tag = rdo_epoch << 8u;
+ 
+ 				cmd.push_constants(&push, 0, sizeof(push));
+-
+-				cmd.set_storage_buffer(0, 0, *bucket_buffer);
+-				cmd.set_storage_buffer(0, 1, *block_stat_buffer);
+-
+ 				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
+ 			}
+ 
+@@ -741,7 +747,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
+ 		RGB_CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1,
+ 		RGB_CONTROL_DITHER_BIT = 1 << 2,
+ 		RGB_CONTROL_OVERLAY_BIT = 1 << 3,
+-		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4
++		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4,
++		RGB_CONTROL_RANGE_SCALE_BIT = 1 << 5
+ 	};
+ 
+ 	enum
+@@ -811,6 +818,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
+ 		flags |= RGB_CONTROL_PRIMARY_CONVERSION_BIT;
+ 	if (chroma == ChromaSubsampling::Chroma420)
+ 		flags |= RGB_CONTROL_CHROMA_SUBSAMPLE_BIT;
++	if (rgb.range_scale != 1.0f)
++		flags |= RGB_CONTROL_RANGE_SCALE_BIT;
+ 
+ 	float dither_strength = 0.0f;
+ 	if (rgb.intermediate_plane_format == VK_FORMAT_R8_UNORM)
+@@ -1642,12 +1651,33 @@ bool Encoder::Impl::encode_quant_and_coding(
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::encode_pre_transformed(
+-		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++void Encoder::Impl::clear_encode_buffers(CommandBuffer &cmd)
+ {
++	rdo_epoch = (rdo_epoch + 1u) & 0x00ffffffu;
++	if (rdo_epoch == 0u)
++	{
++		rdo_epoch = 1u;
++		bucket_buffer_cleared = false;
++	}
++
+ 	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
+-	cmd.fill_buffer(*bucket_buffer, 0);
++	if (!bucket_buffer_cleared)
++	{
++		cmd.fill_buffer(*bucket_buffer, 0);
++		bucket_buffer_cleared = true;
++	}
++	else
++	{
++		cmd.fill_buffer(*bucket_buffer, 0, 0,
++		                RDOBucketOffset + NumRDOBuckets * BlockSpaceSubdivision * sizeof(uint32_t));
++	}
+ 	cmd.fill_buffer(*quant_buffer, 0);
++}
++
++bool Encoder::Impl::encode_pre_transformed(
++		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++{
++	clear_encode_buffers(cmd);
+ 
+ 	// Don't need to read the payload offset counter until quantizer.
+ 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+@@ -1672,9 +1702,7 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
+ 		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+ 	}
+ 
+-	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
+-	cmd.fill_buffer(*bucket_buffer, 0);
+-	cmd.fill_buffer(*quant_buffer, 0);
++	clear_encode_buffers(cmd);
+ 
+ 	// Fused DWT+Quant atomically allocates from payload_data.counter.
+ 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+@@ -1735,9 +1763,7 @@ bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const Bi
+ 		}
+ 	}
+ 
+-	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
+-	cmd.fill_buffer(*bucket_buffer, 0);
+-	cmd.fill_buffer(*quant_buffer, 0);
++	clear_encode_buffers(cmd);
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
+index df02ea8..5cd896f 100644
+--- a/shaders/analyze_rate_control.comp
++++ b/shaders/analyze_rate_control.comp
+@@ -63,6 +63,7 @@ layout(push_constant) uniform Registers
+     uint total_wg_count;
+     uint num_blocks_aligned;
+     uint block_index_shamt;
++    uint frame_tag;
+ } registers;
+ 
+ shared uint shared_rate_cost[16];
+@@ -98,12 +99,12 @@ uint inclusive_max_clustered16(uint v)
+     return v;
+ }
+ 
+-void emit_rdo_operations()
++void emit_rdo_operations(uint max_planes)
+ {
+     float distortion;
+     float cost;
+ 
+-    if (gl_SubgroupInvocationID < 16)
++    if (gl_SubgroupInvocationID <= max_planes)
+     {
+         cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
+         distortion = shared_distortion[gl_SubgroupInvocationID];
+@@ -129,7 +130,7 @@ void emit_rdo_operations()
+         uint unquantized_cost = shared_rate_cost[0];
+         atomicAdd(buckets.consumed_payload, unquantized_cost);
+     }
+-    else if (gl_SubgroupInvocationID < 16)
++    else if (gl_SubgroupInvocationID <= max_planes)
+     {
+         uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1] - shared_rate_cost[gl_SubgroupInvocationID];
+ 
+@@ -141,20 +142,20 @@ void emit_rdo_operations()
+             uint subdivision = block_index >> registers.block_index_shamt;
+             atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
+             buckets.rdo_operations[block_index + inclusive_bucket_index * registers.num_blocks_aligned] =
+-                RDOperation(int(gl_SubgroupInvocationID), block_index | (saving << 16));
++                RDOperation(int(gl_SubgroupInvocationID | registers.frame_tag), block_index | (saving << 16));
+         }
+     }
+ }
+ 
+ void main()
+ {
+-    // Each workgroup processes a 64x64 block and computes all possible rate wins for every potential quant rate.
++    // Each workgroup processes a 32x32 block (16 8x8 blocks) and computes all possible rate wins.
+     uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
+     ivec2 block32x32_index = ivec2(gl_WorkGroupID.xy);
+     ivec2 local_block_index = ivec2(bitfieldExtract(index, 0, 2), bitfieldExtract(index, 2, 2));
+     ivec2 block8x8_index = 4 * block32x32_index + local_block_index;
+ 
+-    uint num_active_planes;
++    uint num_active_planes = 0u;
+ 
+     bool block8x8_in_range = all(lessThan(block8x8_index, registers.resolution_8x8_blocks));
+     int block_index_8x8 = registers.block_offset_8x8 +
+@@ -164,14 +165,19 @@ void main()
+     if (block8x8_in_range)
+         num_active_planes = block_stats.stats[block_index_8x8].num_planes;
+ 
++    // Every subgroup of size >= 16 covers all 16 8x8 blocks, so subgroupMax is uniform across the WG.
++    uint max_planes = min(subgroupMax(num_active_planes), 14u);
++    if (max_planes == 0u)
++        return;
++
+     uint bit_index = index >> 4;
+ 
+-    for (uint i = bit_index; i < 16; i += 4)
++    for (uint i = bit_index; i <= max_planes; i += 4u)
+     {
+         float dist = 0.0;
+-        uint cost = 0;
++        uint cost = 0u;
+ 
+-        if (block8x8_in_range)
++        if (num_active_planes != 0u)
+         {
+             QuantStats stats = block_stats.stats[block_index_8x8].errors[min(i, num_active_planes)];
+             dist = float(stats.square_error);
+@@ -180,8 +186,8 @@ void main()
+ 
+         // 16 bits to encode the control codes, 8 bits to encode Q bits + quant scale.
+         // Cost is encoded in terms of bits. 8x8 blocks are decoded in isolation.
+-        if (cost != 0)
+-            cost += 24;
++        if (cost != 0u)
++            cost += 24u;
+ 
+         if (gl_SubgroupSize == 16)
+         {
+@@ -205,11 +211,11 @@ void main()
+         {
+             // Need to encode a header.
+             // We can eliminate 32x32 blocks if everything decodes to 0.
+-            if (cost != 0)
+-                cost += 64;
++            if (cost != 0u)
++                cost += 64u;
+ 
+             // Each packet is aligned to 4 bytes for practical reasons.
+-            shared_rate_cost[i] = (cost + 31) >> 5;
++            shared_rate_cost[i] = (cost + 31u) >> 5u;
+             shared_distortion[i] = dist;
+         }
+     }
+@@ -217,5 +223,5 @@ void main()
+     barrier();
+ 
+     if (gl_SubgroupID == 0)
+-        emit_rdo_operations();
++        emit_rdo_operations(max_planes);
+ }
+diff --git a/shaders/block_packing.comp b/shaders/block_packing.comp
+index 77654bb..11fc1b0 100644
+--- a/shaders/block_packing.comp
++++ b/shaders/block_packing.comp
+@@ -178,46 +178,40 @@ uint inclusive_add_clustered16(uint v)
+ }
+ 
+ shared uint shared_sign_bank[4][1024 / 32];
+-uint pending_sign_write = 0;
+-uint pending_sign_mask = 0;
++uint pending_sign_write = 0u;
+ 
+ void append_sign_plane(uint bank, inout uint local_sign_offset, uint sign_mask, uint significant_mask)
+ {
+-    // Clock out one bit a time. This seems kinda slow.
+-    while (significant_mask != 0)
++    uint packed = 0u;
++    uint nbits = 0u;
++    while (significant_mask != 0u)
+     {
+         int bit = findLSB(significant_mask);
+-        significant_mask &= significant_mask - 1;
+-        int out_bit = int(local_sign_offset & 31u);
+-        pending_sign_write = bitfieldInsert(pending_sign_write, bitfieldExtract(sign_mask, bit, 1), out_bit, 1);
+-        pending_sign_mask = bitfieldInsert(pending_sign_mask, 1, out_bit, 1);
+-
+-        if (out_bit == 31)
+-        {
+-            if (pending_sign_mask == ~0u)
+-            {
+-                shared_sign_bank[bank][local_sign_offset / 32] = pending_sign_write;
+-            }
+-            else
+-            {
+-                atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
+-                atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
+-            }
+-
+-            pending_sign_mask = 0;
+-        }
++        significant_mask &= significant_mask - 1u;
++        packed |= ((sign_mask >> uint(bit)) & 1u) << nbits;
++        nbits++;
++    }
++    if (nbits == 0u)
++        return;
+ 
+-        local_sign_offset++;
++    uint out_bit = local_sign_offset & 31u;
++    pending_sign_write |= packed << out_bit;
++    if (out_bit + nbits >= 32u)
++    {
++        if (pending_sign_write != 0u)
++            atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
++        uint spilled = out_bit + nbits - 32u;
++        pending_sign_write = spilled != 0u ? (packed >> (32u - out_bit)) : 0u;
+     }
++    local_sign_offset += nbits;
+ }
+ 
+ void flush_sign_plane(uint bank, uint local_sign_offset)
+ {
+-    if (pending_sign_mask != 0)
++    if (pending_sign_write != 0u)
+     {
+-        atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
+-        atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
+-        pending_sign_mask = 0;
++        atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
++        pending_sign_write = 0u;
+     }
+ }
+ 
+@@ -287,10 +281,14 @@ void main()
+     if (payload_total_words != 0)
+         payload_total_words += HeaderSize;
+ 
+-    uint global_payload_offset = 0;
+-    if (writes_header && payload_total_words != 0)
+-        global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
+-    global_payload_offset = subgroupShuffle(global_payload_offset, gl_SubgroupInvocationID | 15u);
++    uint hdr_words = writes_header ? payload_total_words : 0u;
++    uint sg_total_words = subgroupAdd(hdr_words);
++    uint sg_word_offset = subgroupExclusiveAdd(hdr_words);
++    uint sg_base_word = 0u;
++    if (sg_total_words != 0u && subgroupElect())
++        sg_base_word = atomicAdd(payload_data.bitstream_payload_counter, sg_total_words);
++    sg_base_word = subgroupBroadcastFirst(sg_base_word);
++    uint global_payload_offset = subgroupShuffle(sg_base_word + sg_word_offset, gl_SubgroupInvocationID | 15u);
+ 
+     if (writes_header)
+     {
+@@ -317,7 +315,14 @@ void main()
+     uint global_sign_offset = global_planes_offset + subgroupClusteredAdd(required_plane_bytes, 16);
+     global_planes_offset += local_planes_offset;
+ 
+-    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7) / 8;
++    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7u) >> 3u;
++    if (sg_total_words == 0u)
++        return;
++
++    uint sign_words = (total_sign_bytes + 3u) >> 2u;
++    for (uint i = index & 15u; i < sign_words; i += 16u)
++        shared_sign_bank[linear_block_32x32_index][i] = 0u;
++    subgroupBarrier();
+ 
+     // Followed by N code words which map to the local ballot of active 16x16 regions.
+     if (active_code_word)
+diff --git a/shaders/dwt_quant.comp b/shaders/dwt_quant.comp
+index 93ad7f4..f30ab6b 100644
+--- a/shaders/dwt_quant.comp
++++ b/shaders/dwt_quant.comp
+@@ -272,59 +272,6 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
+     }
+ }
+ 
+-float compute_square_error(mat2x4 v, int q, float rdo_scale, out uint num_significant_values)
+-{
+-    v = mat2x4(abs(v[0]), abs(v[1]));
+-    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
+-    num_significant_values = 0;
+-    for (int j = 0; j < 2; j++)
+-        for (int i = 0; i < 4; i++)
+-            if (iv[j][i] != 0.0)
+-                num_significant_values++;
+-    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
+-    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
+-    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+-    mat2x4 err = v - iv;
+-    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
+-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * rdo_scale;
+-}
+-
+-struct QuantResult
+-{
+-    float square_error;
+-    int encode_cost_early;
+-    int block4x2_shifted;
+-    int encode_cost_late_bits;
+-    int quality_planes;
+-};
+-
+-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared, float rdo_scale)
+-{
+-    block4x2_max >>= q;
+-
+-    uint wave8_num_significants;
+-    QuantResult result;
+-
+-    result.square_error = compute_square_error(v, q, rdo_scale, wave8_num_significants) * inv_quant_squared;
+-    result.block4x2_shifted = block4x2_max;
+-
+-    result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
+-    msb -= q;
+-
+-    result.quality_planes = 0;
+-
+-    if (msb >= 3)
+-    {
+-        result.quality_planes = msb - 2;
+-        result.encode_cost_early = result.quality_planes + 1;
+-        result.block4x2_shifted >>= result.quality_planes;
+-    }
+-
+-    result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
+-    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
+-    return result;
+-}
+-
+ float load_band_sample(int band, int sy, int sx, int gy, int gx)
+ {
+     if (gx >= registers.level_resolution.x || gy >= registers.level_resolution.y)
+@@ -359,29 +306,30 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+ 
+     precise vec4 scaled_texels0 = texels0 * quant_res;
+     precise vec4 scaled_texels1 = texels1 * quant_res;
+-    mat2x4 texels = mat2x4(scaled_texels0, scaled_texels1);
+-
+-    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
++    uvec4 sign_bits0 = uvec4(lessThan(scaled_texels0, vec4(0.0))) << uvec4(0, 1, 2, 3);
++    uvec4 sign_bits1 = uvec4(lessThan(scaled_texels1, vec4(0.0))) << uvec4(4, 5, 6, 7);
++    uint sign_byte = sign_bits0.x | sign_bits0.y | sign_bits0.z | sign_bits0.w |
++                     sign_bits1.x | sign_bits1.y | sign_bits1.z | sign_bits1.w;
++
++    vec4 abs_v0 = abs(scaled_texels0);
++    vec4 abs_v1 = abs(scaled_texels1);
++    precise float max_subblock_texel = max(max4(abs_v0), max4(abs_v1));
+     precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
+-    float quant_scale;
+-    uint quant_code;
+-    compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+-    texels *= quant_scale;
+-    max_wave_texels *= quant_scale;
+-    max_subblock_texel *= quant_scale;
+ 
+-    float overall_quant_scale = quant_res * quant_scale;
+-    float inv_quant = 1.0 / overall_quant_scale;
+-    float inv_quant_squared = inv_quant * inv_quant;
+-    ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
+-    ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
+-    int max_absolute_value = int(max_wave_texels);
+-    int block4x2_max = int(max_subblock_texel);
++    float quant_scale = 1.0;
++    uint quant_code = ENCODE_QUANT_IDENTITY;
++    int max_absolute_value = 0;
++    int block4x2_max = 0;
++    if (in_bounds && max_wave_texels >= 1.0)
++    {
++        compute_quant_scale(max_wave_texels, quant_code, quant_scale);
++        max_wave_texels *= quant_scale;
++        max_absolute_value = int(max_wave_texels);
++    }
+ 
+     uint block_index = uint(blk_offset + block_index_8x8.y * registers.block_stride + block_index_8x8.x);
+-
+     bool has_payload = in_bounds && (max_absolute_value != 0);
+-    if (in_bounds && max_absolute_value == 0)
++    if (in_bounds && !has_payload)
+     {
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+@@ -392,19 +340,41 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+     }
+ 
+     int msb = 0;
+-    QuantResult result;
+-    result.square_error = 0.0;
+-    result.encode_cost_early = 0;
+-    result.block4x2_shifted = 0;
+-    result.encode_cost_late_bits = 0;
+-    result.quality_planes = 0;
++    int quality_planes = 0;
++    int block4x2_shifted = 0;
++    int encode_cost_early = 0;
++    int encode_cost_late_bits0 = 0;
+     int scan = 0;
++    uvec4 uabs0 = uvec4(0u);
++    uvec4 uabs1 = uvec4(0u);
+ 
+     if (has_payload)
+     {
++        abs_v0 *= quant_scale;
++        abs_v1 *= quant_scale;
++        max_subblock_texel *= quant_scale;
++        block4x2_max = int(max_subblock_texel);
++        uabs0 = uvec4(abs_v0);
++        uabs1 = uvec4(abs_v1);
++
+         msb = findMSB(max_absolute_value);
+-        result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared, rdo_scale);
+-        scan = scan_clustered8(result.encode_cost_early);
++        bvec4 nz0 = notEqual(uabs0, uvec4(0u));
++        bvec4 nz1 = notEqual(uabs1, uvec4(0u));
++        uint sig0 = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
++                    uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
++        block4x2_shifted = block4x2_max;
++        encode_cost_early = block4x2_max > 0 ? 1 : 0;
++        if (msb >= 3)
++        {
++            quality_planes = msb - 2;
++            encode_cost_early = quality_planes + 1;
++            block4x2_shifted >>= quality_planes;
++        }
++        encode_cost_early += findMSB(block4x2_shifted) + 1;
++        uint packed_cost0 = (uint(max(encode_cost_early - 1, 0)) << 10u) | sig0;
++        uint packed_sum0 = subgroupClusteredAdd(packed_cost0, 8);
++        encode_cost_late_bits0 = int((packed_sum0 >> 10u) * 8u + (packed_sum0 & 1023u));
++        scan = scan_clustered8(encode_cost_early);
+     }
+ 
+     // Aggregate payload counter allocation across the entire subgroup.
+@@ -420,12 +390,11 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+     if (!has_payload)
+         return;
+ 
+-    scan -= result.encode_cost_early;
++    scan -= encode_cost_early;
+ 
+-    int quality_planes = result.quality_planes;
+     uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
+     code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
+-    uint plane_code = uint(findMSB(result.block4x2_shifted) + 1);
++    uint plane_code = uint(findMSB(block4x2_shifted) + 1);
+ 
+     uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+@@ -439,51 +408,73 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+         block_stats.stats[block_index].num_planes = uint(msb + 1);
+         block_stats.stats[block_index].errors[0] = QuantStats(
+             float16_t(0.0),
+-            uint16_t(result.encode_cost_late_bits));
++            uint16_t(encode_cost_late_bits0));
+     }
+ 
++    float overall_quant_scale = quant_res * quant_scale;
++    float inv_quant = 1.0 / overall_quant_scale;
++    float rdo_inv_q2 = rdo_scale * inv_quant * inv_quant;
++
+     for (int q = 1; q <= msb; q++)
+     {
+-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared, rdo_scale);
+-        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
++        uint uq = uint(q);
++        uvec4 s0 = uabs0 >> uq;
++        uvec4 s1 = uabs1 >> uq;
++        bvec4 nz0 = notEqual(s0, uvec4(0u));
++        bvec4 nz1 = notEqual(s1, uvec4(0u));
++        uint sig = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
++                   uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
++        uint half_step = 1u << (uq - 1u);
++        uvec4 q0 = (s0 << uq) + mix(uvec4(0u), uvec4(half_step), nz0);
++        uvec4 q1 = (s1 << uq) + mix(uvec4(0u), uvec4(half_step), nz1);
++        vec4 e0 = abs_v0 - vec4(q0);
++        vec4 e1 = abs_v1 - vec4(q1);
++        float square_error = subgroupClusteredAdd(dot(e0, e0) + dot(e1, e1), 8);
++
++        int bmax_q = block4x2_max >> q;
++        int msb_q = msb - q;
++        int qp = max(msb_q - 2, 0);
++        int shifted_q = bmax_q >> qp;
++        int early_q = (qp > 0 ? qp + 1 : (bmax_q > 0 ? 1 : 0)) + findMSB(shifted_q) + 1;
++        uint packed_cost = (uint(max(early_q - 1, 0)) << 10u) | sig;
++        uint packed_sum = subgroupClusteredAdd(packed_cost, 8);
++        int late_bits = int((packed_sum >> 10u) * 8u + (packed_sum & 1023u));
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+             block_stats.stats[block_index].errors[q] = QuantStats(
+-                float16_t(min(square_error, 60000.0)),
+-                uint16_t(quant_result.encode_cost_late_bits));
++                float16_t(min(square_error * rdo_inv_q2, 60000.0)),
++                uint16_t(late_bits));
+         }
+     }
+ 
+-    float square_error = subgroupClusteredAdd(
+-        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * rdo_scale * inv_quant_squared, 8);
++    float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
++        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+ 
+     uint byte_offset = uint(scan) + global_offset;
+-    bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;
++    bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
+ 
+     if (need_sign)
+     {
+-        uvec4 s0 = uvec4(lessThan(texels[0], vec4(0.0))) << uvec4(0, 1, 2, 3);
+-        uvec4 s1 = uvec4(lessThan(texels[1], vec4(0.0))) << uvec4(4, 5, 6, 7);
+-        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+-        payload_data.data[byte_offset++] = uint8_t(s);
++        payload_data.data[byte_offset++] = uint8_t(sign_byte);
++        uvec4 s0, s1;
++        uint s;
+ 
+         int plane_iterations = quality_planes + int(plane_code);
+         int q = plane_iterations - 1;
+         do
+         {
+             s0 = uvec4(
+-                bitfieldExtract(uint(abs_quant_texels0.x), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.y), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.z), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.w), q, 1));
++                bitfieldExtract(uabs0.x, q, 1),
++                bitfieldExtract(uabs0.y, q, 1),
++                bitfieldExtract(uabs0.z, q, 1),
++                bitfieldExtract(uabs0.w, q, 1));
+             s1 = uvec4(
+-                bitfieldExtract(uint(abs_quant_texels1.x), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.y), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.z), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.w), q, 1));
++                bitfieldExtract(uabs1.x, q, 1),
++                bitfieldExtract(uabs1.y, q, 1),
++                bitfieldExtract(uabs1.z, q, 1),
++                bitfieldExtract(uabs1.w, q, 1));
+             s0 <<= uvec4(0, 1, 2, 3);
+             s1 <<= uvec4(4, 5, 6, 7);
+             s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+diff --git a/shaders/dwt_quant_rgb.comp b/shaders/dwt_quant_rgb.comp
+index 7d2959c..cce092f 100644
+--- a/shaders/dwt_quant_rgb.comp
++++ b/shaders/dwt_quant_rgb.comp
+@@ -24,6 +24,7 @@ const int CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1;
+ const int CONTROL_DITHER_BIT = 1 << 2;
+ const int CONTROL_OVERLAY_BIT = 1 << 3;
+ const int CONTROL_QUANTIZE_8BIT_BIT = 1 << 4;
++const int CONTROL_RANGE_SCALE_BIT = 1 << 5;
+ 
+ layout(constant_id = 0) const int CONTROL = 0;
+ layout(constant_id = 1) const int EOTF = 0;
+@@ -35,6 +36,7 @@ const bool PRIMARY_CONVERSION = (CONTROL & CONTROL_PRIMARY_CONVERSION_BIT) != 0;
+ const bool DITHER = (CONTROL & CONTROL_DITHER_BIT) != 0;
+ const bool OVERLAY = (CONTROL & CONTROL_OVERLAY_BIT) != 0;
+ const bool QUANTIZE_8BIT = (CONTROL & CONTROL_QUANTIZE_8BIT_BIT) != 0;
++const bool HAS_RANGE_SCALE = (CONTROL & CONTROL_RANGE_SCALE_BIT) != 0;
+ 
+ const int TRANSFER_IDENTITY = 0;
+ const int TRANSFER_SRGB = 1;
+@@ -250,7 +252,7 @@ FLOAT finalize_sample(float v, ivec2 mc)
+     v = clamp(v, 0.0, 1.0);
+     if (QUANTIZE_8BIT)
+         v = round(v * 255.0) * (1.0 / 255.0);
+-    if (ubo.range_scale != 1.0)
++    if (HAS_RANGE_SCALE)
+         v *= ubo.range_scale;
+     return FLOAT(v - 0.5);
+ }
+@@ -595,59 +597,6 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
+     }
+ }
+ 
+-float compute_square_error(mat2x4 v, int q, float rdo_scale, out uint num_significant_values)
+-{
+-    v = mat2x4(abs(v[0]), abs(v[1]));
+-    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
+-    num_significant_values = 0;
+-    for (int j = 0; j < 2; j++)
+-        for (int i = 0; i < 4; i++)
+-            if (iv[j][i] != 0.0)
+-                num_significant_values++;
+-    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
+-    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
+-    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+-    mat2x4 err = v - iv;
+-    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
+-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * rdo_scale;
+-}
+-
+-struct QuantResult
+-{
+-    float square_error;
+-    int encode_cost_early;
+-    int block4x2_shifted;
+-    int encode_cost_late_bits;
+-    int quality_planes;
+-};
+-
+-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared, float rdo_scale)
+-{
+-    block4x2_max >>= q;
+-
+-    uint wave8_num_significants;
+-    QuantResult result;
+-
+-    result.square_error = compute_square_error(v, q, rdo_scale, wave8_num_significants) * inv_quant_squared;
+-    result.block4x2_shifted = block4x2_max;
+-
+-    result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
+-    msb -= q;
+-
+-    result.quality_planes = 0;
+-
+-    if (msb >= 3)
+-    {
+-        result.quality_planes = msb - 2;
+-        result.encode_cost_early = result.quality_planes + 1;
+-        result.block4x2_shifted >>= result.quality_planes;
+-    }
+-
+-    result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
+-    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
+-    return result;
+-}
+-
+ float load_band_sample(int band, int sy, int sx, int gy, int gx)
+ {
+     if (gx >= ubo.level_resolution.x || gy >= ubo.level_resolution.y)
+@@ -682,29 +631,30 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+ 
+     precise vec4 scaled_texels0 = texels0 * quant_res;
+     precise vec4 scaled_texels1 = texels1 * quant_res;
+-    mat2x4 texels = mat2x4(scaled_texels0, scaled_texels1);
+-
+-    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
++    uvec4 sign_bits0 = uvec4(lessThan(scaled_texels0, vec4(0.0))) << uvec4(0, 1, 2, 3);
++    uvec4 sign_bits1 = uvec4(lessThan(scaled_texels1, vec4(0.0))) << uvec4(4, 5, 6, 7);
++    uint sign_byte = sign_bits0.x | sign_bits0.y | sign_bits0.z | sign_bits0.w |
++                     sign_bits1.x | sign_bits1.y | sign_bits1.z | sign_bits1.w;
++
++    vec4 abs_v0 = abs(scaled_texels0);
++    vec4 abs_v1 = abs(scaled_texels1);
++    precise float max_subblock_texel = max(max4(abs_v0), max4(abs_v1));
+     precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
+-    float quant_scale;
+-    uint quant_code;
+-    compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+-    texels *= quant_scale;
+-    max_wave_texels *= quant_scale;
+-    max_subblock_texel *= quant_scale;
+ 
+-    float overall_quant_scale = quant_res * quant_scale;
+-    float inv_quant = 1.0 / overall_quant_scale;
+-    float inv_quant_squared = inv_quant * inv_quant;
+-    ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
+-    ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
+-    int max_absolute_value = int(max_wave_texels);
+-    int block4x2_max = int(max_subblock_texel);
++    float quant_scale = 1.0;
++    uint quant_code = ENCODE_QUANT_IDENTITY;
++    int max_absolute_value = 0;
++    int block4x2_max = 0;
++    if (in_bounds && max_wave_texels >= 1.0)
++    {
++        compute_quant_scale(max_wave_texels, quant_code, quant_scale);
++        max_wave_texels *= quant_scale;
++        max_absolute_value = int(max_wave_texels);
++    }
+ 
+     uint block_index = uint(blk_offset + block_index_8x8.y * ubo.block_stride + block_index_8x8.x);
+-
+     bool has_payload = in_bounds && (max_absolute_value != 0);
+-    if (in_bounds && max_absolute_value == 0)
++    if (in_bounds && !has_payload)
+     {
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+@@ -715,21 +665,44 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+     }
+ 
+     int msb = 0;
+-    QuantResult result;
+-    result.square_error = 0.0;
+-    result.encode_cost_early = 0;
+-    result.block4x2_shifted = 0;
+-    result.encode_cost_late_bits = 0;
+-    result.quality_planes = 0;
++    int quality_planes = 0;
++    int block4x2_shifted = 0;
++    int encode_cost_early = 0;
++    int encode_cost_late_bits0 = 0;
+     int scan = 0;
++    uvec4 uabs0 = uvec4(0u);
++    uvec4 uabs1 = uvec4(0u);
+ 
+     if (has_payload)
+     {
++        abs_v0 *= quant_scale;
++        abs_v1 *= quant_scale;
++        max_subblock_texel *= quant_scale;
++        block4x2_max = int(max_subblock_texel);
++        uabs0 = uvec4(abs_v0);
++        uabs1 = uvec4(abs_v1);
++
+         msb = findMSB(max_absolute_value);
+-        result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared, rdo_scale);
+-        scan = scan_clustered8(result.encode_cost_early);
++        bvec4 nz0 = notEqual(uabs0, uvec4(0u));
++        bvec4 nz1 = notEqual(uabs1, uvec4(0u));
++        uint sig0 = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
++                    uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
++        block4x2_shifted = block4x2_max;
++        encode_cost_early = block4x2_max > 0 ? 1 : 0;
++        if (msb >= 3)
++        {
++            quality_planes = msb - 2;
++            encode_cost_early = quality_planes + 1;
++            block4x2_shifted >>= quality_planes;
++        }
++        encode_cost_early += findMSB(block4x2_shifted) + 1;
++        uint packed_cost0 = (uint(max(encode_cost_early - 1, 0)) << 10u) | sig0;
++        uint packed_sum0 = subgroupClusteredAdd(packed_cost0, 8);
++        encode_cost_late_bits0 = int((packed_sum0 >> 10u) * 8u + (packed_sum0 & 1023u));
++        scan = scan_clustered8(encode_cost_early);
+     }
+ 
++    // Aggregate payload counter allocation across the entire subgroup.
+     uint block_bytes = (has_payload && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
+     uint sg_total = subgroupAdd(block_bytes);
+     uint sg_offset = subgroupExclusiveAdd(block_bytes);
+@@ -742,12 +715,11 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+     if (!has_payload)
+         return;
+ 
+-    scan -= result.encode_cost_early;
++    scan -= encode_cost_early;
+ 
+-    int quality_planes = result.quality_planes;
+     uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
+     code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
+-    uint plane_code = uint(findMSB(result.block4x2_shifted) + 1);
++    uint plane_code = uint(findMSB(block4x2_shifted) + 1);
+ 
+     uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+@@ -761,51 +733,73 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+         block_stats.stats[block_index].num_planes = uint(msb + 1);
+         block_stats.stats[block_index].errors[0] = QuantStats(
+             float16_t(0.0),
+-            uint16_t(result.encode_cost_late_bits));
++            uint16_t(encode_cost_late_bits0));
+     }
+ 
++    float overall_quant_scale = quant_res * quant_scale;
++    float inv_quant = 1.0 / overall_quant_scale;
++    float rdo_inv_q2 = rdo_scale * inv_quant * inv_quant;
++
+     for (int q = 1; q <= msb; q++)
+     {
+-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared, rdo_scale);
+-        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
++        uint uq = uint(q);
++        uvec4 s0 = uabs0 >> uq;
++        uvec4 s1 = uabs1 >> uq;
++        bvec4 nz0 = notEqual(s0, uvec4(0u));
++        bvec4 nz1 = notEqual(s1, uvec4(0u));
++        uint sig = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
++                   uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
++        uint half_step = 1u << (uq - 1u);
++        uvec4 q0 = (s0 << uq) + mix(uvec4(0u), uvec4(half_step), nz0);
++        uvec4 q1 = (s1 << uq) + mix(uvec4(0u), uvec4(half_step), nz1);
++        vec4 e0 = abs_v0 - vec4(q0);
++        vec4 e1 = abs_v1 - vec4(q1);
++        float square_error = subgroupClusteredAdd(dot(e0, e0) + dot(e1, e1), 8);
++
++        int bmax_q = block4x2_max >> q;
++        int msb_q = msb - q;
++        int qp = max(msb_q - 2, 0);
++        int shifted_q = bmax_q >> qp;
++        int early_q = (qp > 0 ? qp + 1 : (bmax_q > 0 ? 1 : 0)) + findMSB(shifted_q) + 1;
++        uint packed_cost = (uint(max(early_q - 1, 0)) << 10u) | sig;
++        uint packed_sum = subgroupClusteredAdd(packed_cost, 8);
++        int late_bits = int((packed_sum >> 10u) * 8u + (packed_sum & 1023u));
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+             block_stats.stats[block_index].errors[q] = QuantStats(
+-                float16_t(min(square_error, 60000.0)),
+-                uint16_t(quant_result.encode_cost_late_bits));
++                float16_t(min(square_error * rdo_inv_q2, 60000.0)),
++                uint16_t(late_bits));
+         }
+     }
+ 
+-    float square_error = subgroupClusteredAdd(
+-        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * rdo_scale * inv_quant_squared, 8);
++    float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
++        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+ 
+     uint byte_offset = uint(scan) + global_offset;
+-    bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;
++    bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
+ 
+     if (need_sign)
+     {
+-        uvec4 s0 = uvec4(lessThan(texels[0], vec4(0.0))) << uvec4(0, 1, 2, 3);
+-        uvec4 s1 = uvec4(lessThan(texels[1], vec4(0.0))) << uvec4(4, 5, 6, 7);
+-        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+-        payload_data.data[byte_offset++] = uint8_t(s);
++        payload_data.data[byte_offset++] = uint8_t(sign_byte);
++        uvec4 s0, s1;
++        uint s;
+ 
+         int plane_iterations = quality_planes + int(plane_code);
+         int q = plane_iterations - 1;
+         do
+         {
+             s0 = uvec4(
+-                bitfieldExtract(uint(abs_quant_texels0.x), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.y), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.z), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels0.w), q, 1));
++                bitfieldExtract(uabs0.x, q, 1),
++                bitfieldExtract(uabs0.y, q, 1),
++                bitfieldExtract(uabs0.z, q, 1),
++                bitfieldExtract(uabs0.w, q, 1));
+             s1 = uvec4(
+-                bitfieldExtract(uint(abs_quant_texels1.x), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.y), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.z), q, 1),
+-                bitfieldExtract(uint(abs_quant_texels1.w), q, 1));
++                bitfieldExtract(uabs1.x, q, 1),
++                bitfieldExtract(uabs1.y, q, 1),
++                bitfieldExtract(uabs1.z, q, 1),
++                bitfieldExtract(uabs1.w, q, 1));
+             s0 <<= uvec4(0, 1, 2, 3);
+             s1 <<= uvec4(4, 5, 6, 7);
+             s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+diff --git a/shaders/resolve_rate_control.comp b/shaders/resolve_rate_control.comp
+index 0b8f8e2..a468827 100644
+--- a/shaders/resolve_rate_control.comp
++++ b/shaders/resolve_rate_control.comp
+@@ -33,6 +33,7 @@ layout(push_constant) uniform Registers
+ {
+     uint target_payload_size;
+     uint num_blocks_per_subdivision;
++    uint frame_tag;
+ } registers;
+ 
+ void main()
+@@ -64,7 +65,11 @@ void main()
+     {
+         RDOperation op = RDOperation(0, 0);
+         if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
+-            op = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
++        {
++            RDOperation candidate = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
++            if ((uint(candidate.quant) & ~0xffu) == registers.frame_tag)
++                op = RDOperation(int(uint(candidate.quant) & 0xffu), candidate.block_offset_saving);
++        }
+ 
+         uint saving = bitfieldExtract(op.block_offset_saving, 16, 16);
+         uint block_offset = bitfieldExtract(op.block_offset_saving, 0, 16);

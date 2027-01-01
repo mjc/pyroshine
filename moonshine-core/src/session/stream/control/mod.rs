@@ -2,6 +2,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aes_gcm::{
+	Aes128Gcm, Key,
+	aead::{AeadInOut, KeyInit, Nonce, Tag},
+};
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -10,6 +14,7 @@ use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use self::input::gamepad::GamepadConfig;
 use self::{feedback::FeedbackCommand, input::InputHandler};
+#[cfg(test)]
 use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
 use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
@@ -269,7 +274,80 @@ fn control_nonce(sequence_number: u32, origin: u8) -> [u8; 12] {
 	nonce
 }
 
+/// Cached AES-128-GCM cipher and scratch buffers for one control stream loop,
+/// avoiding per-packet key-schedule expansion and heap allocations on hot input
+/// and feedback paths.
+pub(super) struct ControlCipher {
+	generation: u64,
+	cipher: Box<Aes128Gcm>,
+	rx_buf: Vec<u8>,
+	tx_buf: Vec<u8>,
+}
+
+impl ControlCipher {
+	fn from_keys(keys: &ActiveKeys) -> Self {
+		let material = keys.material();
+		Self {
+			generation: material.generation(),
+			cipher: Box::new(Aes128Gcm::new(&Key::<Aes128Gcm>::from(*material.key().as_bytes()))),
+			rx_buf: Vec::with_capacity(256),
+			tx_buf: Vec::with_capacity(256),
+		}
+	}
+
+	fn sync(&mut self, keys: &ActiveKeys) {
+		let material = keys.material();
+		if material.generation() != self.generation {
+			self.generation = material.generation();
+			*self.cipher = Aes128Gcm::new(&Key::<Aes128Gcm>::from(*material.key().as_bytes()));
+		}
+	}
+
+	pub(super) fn decrypt_client(
+		&mut self,
+		sequence_number: u32,
+		tag: &[u8; 16],
+		ciphertext: &[u8],
+	) -> Result<&[u8], ()> {
+		self.rx_buf.clear();
+		self.rx_buf.extend_from_slice(ciphertext);
+		let nonce = Nonce::<Aes128Gcm>::from(control_nonce(sequence_number, b'C'));
+		let tag: &Tag<Aes128Gcm> = tag.into();
+		self.cipher
+			.decrypt_inout_detached(&nonce, b"", self.rx_buf.as_mut_slice().into(), tag)
+			.map_err(|_| ())?;
+		Ok(&self.rx_buf)
+	}
+
+	fn encrypt_host(&mut self, sequence_number: u32, payload: &[u8]) -> Result<&[u8], ()> {
+		if payload.is_empty() {
+			tracing::warn!("Failed to encrypt control data.");
+			return Err(());
+		}
+		let length = u16::try_from(4 + ENCRYPTION_TAG_LENGTH + payload.len())
+			.map_err(|_| tracing::warn!("Control message is too large to encrypt"))?;
+		let payload_offset = CONTROL_HEADER_LENGTH + 4 + ENCRYPTION_TAG_LENGTH;
+		self.tx_buf.clear();
+		self.tx_buf.reserve(payload_offset + payload.len());
+		self.tx_buf
+			.extend_from_slice(&(ControlMessageType::Encrypted as u16).to_le_bytes());
+		self.tx_buf.extend_from_slice(&length.to_le_bytes());
+		self.tx_buf.extend_from_slice(&sequence_number.to_le_bytes());
+		self.tx_buf.extend_from_slice(&[0u8; ENCRYPTION_TAG_LENGTH]);
+		self.tx_buf.extend_from_slice(payload);
+
+		let nonce = Nonce::<Aes128Gcm>::from(control_nonce(sequence_number, b'H'));
+		let tag = self
+			.cipher
+			.encrypt_inout_detached(&nonce, b"", (&mut self.tx_buf[payload_offset..]).into())
+			.map_err(|e| tracing::warn!("Failed to encrypt control data: {e}"))?;
+		self.tx_buf[CONTROL_HEADER_LENGTH + 4..payload_offset].copy_from_slice(&tag);
+		Ok(&self.tx_buf)
+	}
+}
+
 /// Authenticate and decrypt a client-originated control envelope.
+#[cfg(test)]
 fn decrypt_control(key: &[u8], sequence_number: u32, tag: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, ()> {
 	// Check before the AES-GCM key conversion, which panics on other lengths.
 	if key.len() != 16 {
@@ -278,6 +356,7 @@ fn decrypt_control(key: &[u8], sequence_number: u32, tag: &[u8; 16], ciphertext:
 	decrypt(ciphertext, key, &control_nonce(sequence_number, b'C'), tag).map_err(|_| ())
 }
 
+#[cfg(test)]
 fn encode_control_envelope(key: &[u8], sequence_number: u32, origin: u8, payload: &[u8]) -> Result<Vec<u8>, ()> {
 	if key.len() != 16 {
 		tracing::warn!("Key length has {} bytes, but expected {} bytes.", key.len(), 16);
@@ -304,6 +383,7 @@ fn encode_control_envelope(key: &[u8], sequence_number: u32, origin: u8, payload
 }
 
 /// Encrypt a host-originated control message.
+#[cfg(test)]
 fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
 	encode_control_envelope(key, sequence_number, b'H', payload)
 }
@@ -400,9 +480,12 @@ impl ControlStream {
 			config.port,
 		);
 
+		// Only one active client owns a session at a time; 16 peer slots leave
+		// ample headroom for reconnect overlap and rejected peers while cutting
+		// ENet's per-tick peer table scans 8x compared to 128 slots.
 		let host_config = HostConfig {
 			address: Some(socket_address),
-			peer_count: 128,
+			peer_count: 16,
 			channel_limit: 0x30,
 			..Default::default()
 		};
@@ -519,32 +602,47 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 /// is the GCM nonce counter, so it is allocated from the key's control nonce
 /// sequence: it never restarts for a key that was used before (resume with the
 /// same key, a new control task, or a later session reusing the key).
-fn send_to_peer(host: &mut Host, peer_id: tokio_enet::PeerId, keys: &ActiveKeys, payload: &[u8], label: &str) {
+fn send_to_peer(
+	host: &mut Host,
+	peer_id: tokio_enet::PeerId,
+	keys: &ActiveKeys,
+	cipher: &mut ControlCipher,
+	payload: &[u8],
+	label: &str,
+) {
 	let Ok(sequence_number) = keys.material().nonces().control.reserve(1) else {
 		tracing::error!("Control encryption nonce space exhausted; not sending {label}");
 		return;
 	};
+	cipher.sync(keys);
 	// `CONTROL_NONCE_END` bounds the sequence to the 32-bit envelope field.
 	let sequence_number = sequence_number as u32;
-	if let Ok(packet) = encode_control(keys.key().as_bytes(), sequence_number, payload)
+	if let Ok(packet) = cipher.encrypt_host(sequence_number, payload)
 		&& let Some(peer) = host.peer_mut(peer_id)
 		&& peer.state() == PeerState::Connected
 	{
 		let _ = peer
-			.send(0, Packet::new(packet.as_slice(), PacketMode::ReliableSequenced))
+			.send(0, Packet::new(packet, PacketMode::ReliableSequenced))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
 	}
 }
 
 /// Build and send an HDR mode control message, then advance `sequence_number`.
-fn send_hdr_state(host: &mut Host, peer_id: tokio_enet::PeerId, state: &HdrModeState, keys: &ActiveKeys, label: &str) {
+fn send_hdr_state(
+	host: &mut Host,
+	peer_id: tokio_enet::PeerId,
+	state: &HdrModeState,
+	keys: &ActiveKeys,
+	cipher: &mut ControlCipher,
+	label: &str,
+) {
 	// Same values as the bitstream metadata of the frame (see
 	// `Hdr10Metadata::for_stream`).
 	let metadata = state
 		.enabled
 		.then(|| Hdr10Metadata::for_stream(state.metadata.as_ref()));
 	let payload = build_hdr_mode_payload(state.enabled, metadata.as_ref());
-	send_to_peer(host, peer_id, keys, &payload, label);
+	send_to_peer(host, peer_id, keys, cipher, &payload, label);
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 }
 
@@ -563,9 +661,6 @@ async fn adopt_current_generation(
 	feedback_tx: &mut mpsc::Sender<FeedbackCommand>,
 	feedback_rx: &mut mpsc::Receiver<FeedbackCommand>,
 ) -> Result<(), ()> {
-	if !authorization_rx.has_changed().unwrap_or(false) {
-		return Ok(());
-	}
 	let (generation, endpoint) = {
 		let authorization = authorization_rx.borrow_and_update();
 		(authorization.generation(), authorization.browser().cloned())
@@ -588,11 +683,16 @@ async fn adopt_current_generation(
 	if had_owner {
 		input.reset().await?;
 	}
+	let mut disconnected = false;
 	for peer_id in stale_peers {
 		tracing::info!(%peer_id, "Disconnecting control peer of a replaced launch/resume generation");
 		if let Some(peer) = host.peer_mut(peer_id) {
 			peer.disconnect(0);
+			disconnected = true;
 		}
+	}
+	if disconnected {
+		let _ = host.flush().await;
 	}
 	Ok(())
 }
@@ -680,7 +780,7 @@ async fn handle_browser_command(
 			}
 		},
 		BrowserCommand::Input(event) => {
-			let _ = input.handle_raw_input(&event, feedback_tx.clone()).await;
+			let _ = input.handle_raw_input(&event, feedback_tx).await;
 		},
 		BrowserCommand::RequestKeyFrame => video.request_idr_frame(),
 		BrowserCommand::InvalidateReferenceFrames { first, last } => video.invalidate_reference_frames(first, last),
@@ -725,19 +825,21 @@ async fn run_control_loop(
 		..Default::default()
 	};
 	context.presence.send_replace(presence);
+	let mut cipher = ControlCipher::from_keys(&context.keys_rx.borrow());
 
 	while !stop_session_manager.is_shutdown_triggered() {
-		if adopt_current_generation(
-			&mut host,
-			&mut peers,
-			&mut browser,
-			&mut authorization_rx,
-			&mut input_handler,
-			&mut feedback_tx,
-			&mut feedback_rx,
-		)
-		.await
-		.is_err()
+		if authorization_rx.has_changed().unwrap_or(false)
+			&& adopt_current_generation(
+				&mut host,
+				&mut peers,
+				&mut browser,
+				&mut authorization_rx,
+				&mut input_handler,
+				&mut feedback_tx,
+				&mut feedback_rx,
+			)
+			.await
+			.is_err()
 		{
 			break;
 		}
@@ -747,6 +849,7 @@ async fn run_control_loop(
 
 		// Forward all queued feedback (bounded by the channel), so producers that
 		// coalesce on a full channel catch up within one pass.
+		let mut sent_outgoing = false;
 		while let Ok(command) = feedback_rx.try_recv() {
 			if let Some(browser) = &browser {
 				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
@@ -758,7 +861,11 @@ async fn run_control_loop(
 			tracing::debug!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let keys = context.keys_rx.borrow().clone();
-			send_to_peer(&mut host, peer_id, &keys, &payload, "feedback");
+			send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+			sent_outgoing = true;
+		}
+		if sent_outgoing {
+			let _ = host.flush().await;
 		}
 
 		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
@@ -793,27 +900,85 @@ async fn run_control_loop(
 				}
 			}
 			Duration::from_millis(1)
+		} else if peers.active().is_some() {
+			// Feedback, authorization, HDR metadata and shutdown all wake the
+			// `select!` below immediately, so ENet only needs periodic service
+			// for keepalive pings (500 ms) and reliable retransmits.
+			Duration::from_millis(100)
 		} else {
-			Duration::from_millis(10)
+			// No active peer to send feedback/HDR updates to; incoming UDP
+			// connections still wake `recv_from` immediately.
+			Duration::from_millis(250)
 		};
 
-		let event = host
-			.service(service_timeout)
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"));
+		let event = if browser.is_some() {
+			host.service(service_timeout)
+				.await
+				.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+		} else {
+			tokio::select! {
+				biased;
+				_ = stop_session_manager.wait_shutdown_triggered() => break,
+				Ok(()) = authorization_rx.changed() => {
+					if adopt_current_generation(
+						&mut host,
+						&mut peers,
+						&mut browser,
+						&mut authorization_rx,
+						&mut input_handler,
+						&mut feedback_tx,
+						&mut feedback_rx,
+					)
+					.await
+					.is_err()
+					{
+						break;
+					}
+					continue;
+				},
+				Some(command) = feedback_rx.recv() => {
+					if let Some(peer_id) = peers.active() {
+						let keys = context.keys_rx.borrow().clone();
+						tracing::debug!("Sending control feedback command: {command:?}");
+						let payload = command.as_packet();
+						send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+						while let Ok(more) = feedback_rx.try_recv() {
+							tracing::debug!("Sending control feedback command: {more:?}");
+							let payload = more.as_packet();
+							send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+						}
+						let _ = host.flush().await;
+					}
+					continue;
+				},
+				Ok(()) = hdr_metadata_rx.changed(), if peers.active().is_some() => {
+					if let Some(peer_id) = peers.active() {
+						let state = hdr_metadata_rx.borrow_and_update().clone();
+						let keys = context.keys_rx.borrow().clone();
+						send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
+						let _ = host.flush().await;
+					}
+					continue;
+				},
+				res = host.service(service_timeout) => {
+					res.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+				}
+			}
+		};
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
-		if adopt_current_generation(
-			&mut host,
-			&mut peers,
-			&mut browser,
-			&mut authorization_rx,
-			&mut input_handler,
-			&mut feedback_tx,
-			&mut feedback_rx,
-		)
-		.await
-		.is_err()
+		if authorization_rx.has_changed().unwrap_or(false)
+			&& adopt_current_generation(
+				&mut host,
+				&mut peers,
+				&mut browser,
+				&mut authorization_rx,
+				&mut input_handler,
+				&mut feedback_tx,
+				&mut feedback_rx,
+			)
+			.await
+			.is_err()
 		{
 			break;
 		}
@@ -852,10 +1017,11 @@ async fn run_control_loop(
 			Ok(Some(Event::Receive {
 				peer_id, ref packet, ..
 			})) => {
-				let authenticated = {
+				{
 					let keys = context.keys_rx.borrow();
-					peers.authenticate(peer_id, packet.data(), keys.key().as_bytes())
-				};
+					cipher.sync(&keys);
+				}
+				let authenticated = peers.authenticate_with(peer_id, packet.data(), &mut cipher);
 				let decrypted = match authenticated {
 					Ok(decrypted) => decrypted,
 					// The authenticated client keeps its session; a bad packet is dropped.
@@ -870,7 +1036,7 @@ async fn run_control_loop(
 						continue;
 					},
 				};
-				let control_message = match ControlMessage::from_decrypted(&decrypted) {
+				let control_message = match ControlMessage::from_decrypted(decrypted) {
 					Ok(control_message) => control_message,
 					Err(error) => {
 						tracing::debug!(?error, "Dropping malformed decrypted control message");
@@ -903,7 +1069,7 @@ async fn run_control_loop(
 						}
 					},
 					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
+						let _ = input_handler.handle_raw_input(event, &feedback_tx).await;
 					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
@@ -954,13 +1120,15 @@ async fn run_control_loop(
 		}
 
 		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
+		let mut sent_hdr = false;
 		if send_hdr_mode {
 			send_hdr_mode = false;
 			if let Some(peer_id) = peers.active() {
 				let state = hdr_metadata_rx.borrow_and_update().clone();
 				let keys = context.keys_rx.borrow().clone();
 				tracing::info!("Informing client: HDR session");
-				send_hdr_state(&mut host, peer_id, &state, &keys, "initial");
+				send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "initial");
+				sent_hdr = true;
 			}
 		}
 
@@ -970,7 +1138,11 @@ async fn run_control_loop(
 		{
 			let state = hdr_metadata_rx.borrow_and_update().clone();
 			let keys = context.keys_rx.borrow().clone();
-			send_hdr_state(&mut host, peer_id, &state, &keys, "metadata update");
+			send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
+			sent_hdr = true;
+		}
+		if sent_hdr {
+			let _ = host.flush().await;
 		}
 	}
 
@@ -988,7 +1160,14 @@ async fn run_control_loop(
 	let termination_payload = build_termination_payload(0x80030023);
 	if let Some(peer_id) = peers.active() {
 		let keys = context.keys_rx.borrow().clone();
-		send_to_peer(&mut host, peer_id, &keys, &termination_payload, "termination");
+		send_to_peer(
+			&mut host,
+			peer_id,
+			&keys,
+			&mut cipher,
+			&termination_payload,
+			"termination",
+		);
 	}
 	let _ = host.flush().await;
 
@@ -1145,6 +1324,80 @@ mod tests {
 			panic!("expected an envelope");
 		};
 		assert!(decrypt_control(&KEY, 2, &tag, ciphertext).is_err());
+	}
+
+	#[test]
+	fn cached_control_cipher_matches_reference_reuses_buffers_and_rotates_keys() {
+		use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+
+		let mut ledger = KeyLedger::default();
+		let keys1 = ledger.publish(SessionKeyData::new(
+			RemoteInputKey::from_bytes(KEY),
+			RemoteInputKeyId::new(1),
+		));
+		let mut cipher = ControlCipher::from_keys(&keys1);
+		let payload = plaintext_control(0x0302, &[1, 2, 3, 4]);
+
+		let expected_host = encode_control(&KEY, 42, &payload).unwrap();
+		let actual_host = cipher.encrypt_host(42, &payload).unwrap().to_vec();
+		assert_eq!(actual_host, expected_host);
+		let tx_ptr = cipher.tx_buf.as_ptr();
+		let _ = cipher.encrypt_host(43, &payload).unwrap();
+		assert_eq!(
+			cipher.tx_buf.as_ptr(),
+			tx_ptr,
+			"tx_buf should be reused without realloc"
+		);
+
+		let client_pkt = encode_client_control(&KEY, 7, &payload);
+		let Ok(ControlMessage::Encrypted {
+			sequence_number,
+			tag,
+			ciphertext,
+		}) = ControlMessage::from_bytes(&client_pkt)
+		else {
+			panic!("expected encrypted client packet");
+		};
+		assert_eq!(
+			cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+			payload
+		);
+		let rx_ptr = cipher.rx_buf.as_ptr();
+		assert_eq!(
+			cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+			payload
+		);
+		assert_eq!(
+			cipher.rx_buf.as_ptr(),
+			rx_ptr,
+			"rx_buf should be reused without realloc"
+		);
+
+		// Key rotation updates the cached cipher on generation change.
+		let key2 = [0x99u8; 16];
+		let keys2 = ledger.publish(SessionKeyData::new(
+			RemoteInputKey::from_bytes(key2),
+			RemoteInputKeyId::new(2),
+		));
+		cipher.sync(&keys2);
+		assert!(cipher.decrypt_client(sequence_number, &tag, ciphertext).is_err());
+		let client_pkt2 = encode_client_control(&key2, 8, &payload);
+		let Ok(ControlMessage::Encrypted {
+			sequence_number,
+			tag,
+			ciphertext,
+		}) = ControlMessage::from_bytes(&client_pkt2)
+		else {
+			panic!("expected encrypted client packet");
+		};
+		assert_eq!(
+			cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+			payload
+		);
+		assert_eq!(
+			cipher.encrypt_host(9, &payload).unwrap(),
+			encode_control(&key2, 9, &payload).unwrap().as_slice()
+		);
 	}
 
 	#[test]

@@ -44,6 +44,26 @@ use std::os::unix::io::{BorrowedFd, IntoRawFd};
 use std::sync::OnceLock;
 use tracing::debug;
 
+/// The capture path stores at most four DRM modifier planes per frame.
+/// Keep this in sync with the bounded plane array in `pipeline::mod`.
+pub(super) const MAX_PLANES: usize = 4;
+
+fn subresource_layouts(planes: &[DmaBufPlane]) -> Result<([vk::SubresourceLayout; MAX_PLANES], usize), String> {
+	if planes.is_empty() {
+		return Err("At least one DMA-BUF plane is required".to_string());
+	}
+	if planes.len() > MAX_PLANES {
+		return Err(format!("DMA-BUF has {} planes; maximum is {MAX_PLANES}", planes.len()));
+	}
+	let mut layouts = [vk::SubresourceLayout::default(); MAX_PLANES];
+	for (layout, plane) in layouts.iter_mut().zip(planes) {
+		*layout = vk::SubresourceLayout::default()
+			.offset(plane.offset as u64)
+			.row_pitch(plane.stride as u64);
+	}
+	Ok((layouts, planes.len()))
+}
+
 /// Own partially-created resources until the import has completely succeeded.
 /// Every setup/driver error must release the image and any allocated memory.
 struct ImportResources<'a> {
@@ -153,7 +173,8 @@ fn kcmp_file(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
 	let [a, b] = [a, b].map(|fd| libc::c_ulong::from(fd.as_raw_fd().unsigned_abs()));
 
 	// SAFETY: syscall with scalar arguments; fds are only compared, not accessed.
-	let result = unsafe { libc::syscall(libc::SYS_kcmp, libc::getpid(), libc::getpid(), KCMP_FILE, a, b) };
+	let pid = unsafe { libc::getpid() };
+	let result = unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, a, b) };
 	if result < 0 {
 		return Err(io::Error::last_os_error());
 	}
@@ -176,14 +197,14 @@ pub(crate) fn same_buffer(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
 
 /// Identity of a DMA-BUF: the device and inode number of its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BufferId {
+pub(crate) struct BufferId {
 	dev: libc::dev_t,
 	ino: libc::ino_t,
 }
 
 impl BufferId {
 	/// Read the identity of the file behind `fd` with `fstat(2)`.
-	fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
+	pub(crate) fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
 		let mut stat = MaybeUninit::<libc::stat>::uninit();
 		// SAFETY: `fd` is open, and `stat` has room for a `struct stat`.
 		if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
@@ -288,8 +309,16 @@ impl DmaBufImporter {
 		format: vk::Format,
 		planes: &[DmaBufPlane],
 	) -> Result<(vk::Image, vk::DeviceMemory), String> {
-		if planes.is_empty() {
-			return Err("At least one DMA-BUF plane is required".to_string());
+		let (plane_layouts, plane_layout_count) = subresource_layouts(planes)?;
+		if planes.len() > 1 {
+			// SAFETY: caller guarantees every `DmaBufPlane::fd` stays open for the duration of `import`.
+			let first = unsafe { BorrowedFd::borrow_raw(planes[0].fd) };
+			if planes[1..]
+				.iter()
+				.any(|p| !same_buffer(first, unsafe { BorrowedFd::borrow_raw(p.fd) }))
+			{
+				return Err("Multi-plane DMA-BUF planes belong to distinct memory objects".to_string());
+			}
 		}
 
 		let device = self.context.device();
@@ -297,19 +326,10 @@ impl DmaBufImporter {
 		// Build DRM format modifier plane layouts for all planes.
 		// AMD modifiers (e.g. tiled/DCC) may require multiple planes;
 		// the layout count must match the modifier's expected plane count.
-		let plane_layouts: Vec<vk::SubresourceLayout> = planes
-			.iter()
-			.map(|p| {
-				vk::SubresourceLayout::default()
-					.offset(p.offset as u64)
-					.row_pitch(p.stride as u64)
-			})
-			.collect();
-
 		let modifier = planes[0].modifier;
 		let mut drm_format_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
 			.drm_format_modifier(modifier)
-			.plane_layouts(&plane_layouts);
+			.plane_layouts(&plane_layouts[..plane_layout_count]);
 
 		let mut external_memory_info =
 			vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -405,10 +425,49 @@ impl DmaBufImporter {
 
 #[cfg(test)]
 mod tests {
-	use super::{BufferId, CompareMethod, DmaBufPlane, ImportResources, KcmpProbe, kcmp_file, same_buffer};
+	use super::{
+		BufferId, CompareMethod, DmaBufPlane, ImportResources, KcmpProbe, MAX_PLANES, kcmp_file, same_buffer,
+		subresource_layouts,
+	};
 	use ash::vk;
 	use std::io;
 	use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+
+	#[test]
+	fn modifier_plane_layouts_use_bounded_storage_and_preserve_values() {
+		let planes = [
+			DmaBufPlane {
+				fd: 3,
+				offset: 16,
+				stride: 128,
+				modifier: 7,
+			},
+			DmaBufPlane {
+				fd: 3,
+				offset: 32,
+				stride: 64,
+				modifier: 7,
+			},
+		];
+		let (layouts, count) = subresource_layouts(&planes).unwrap();
+		assert_eq!(count, planes.len());
+		assert_eq!(layouts[0].offset, 16);
+		assert_eq!(layouts[0].row_pitch, 128);
+		assert_eq!(layouts[1].offset, 32);
+		assert_eq!(layouts[1].row_pitch, 64);
+	}
+
+	#[test]
+	fn modifier_plane_layouts_reject_empty_and_oversized_inputs() {
+		assert!(subresource_layouts(&[]).is_err());
+		let planes = [DmaBufPlane {
+			fd: 3,
+			offset: 0,
+			stride: 1,
+			modifier: 0,
+		}; MAX_PLANES + 1];
+		assert!(subresource_layouts(&planes).unwrap_err().contains("maximum is 4"));
+	}
 
 	#[test]
 	fn incomplete_imports_release_resources_but_success_transfers_ownership() {

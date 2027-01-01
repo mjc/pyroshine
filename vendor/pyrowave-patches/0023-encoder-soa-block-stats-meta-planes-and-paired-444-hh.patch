@@ -1,0 +1,654 @@
+From 3d011b32204d92f16ecc78338cf6e0025308d8cf Mon Sep 17 00:00:00 2001
+From: Pyroshine <pyroshine@local>
+Date: Tue, 15 Dec 2026 00:15:53 -0700
+Subject: [PATCH] encoder: SoA block_stats, BlockMeta num_planes, and paired
+ 4:4:4 HH0 pass
+
+Pack each 8x8 block's num_planes (0..14) into the unused upper byte
+(bits 24..31) of BlockMeta.code_word and store block_stats as a
+structure of arrays (15 planes x block_count_8x8 QuantStats):
+
+- dwt_quant.comp, dwt_quant_rgb.comp, and wavelet_quant.comp skip all
+  block_stats writes for zero blocks and write only active planes
+  0..msb+1 with coalesced adjacent-block strides.
+- analyze_rate_control.comp reads num_planes from the 8x smaller
+  meta_buffer (skipping block_stats entirely on empty blocks) and reads
+  errors[i] with coalesced SoA indexing across the 16 blocks of a 32x32
+  tile.
+- block_packing.comp skips block_stats reads whenever a block is
+  quantized to zero (!active_code_word), drops the redundant num_planes
+  load, reads errors[quant] with coalesced SoA indexing, and defers the
+  payload_data sign_plane read until out_planes != 0.
+- In dwt_quant_rgb.comp's FUSE_CHROMA_444 variant, defer Y's HH0
+  quantization into wave 1 (threads 32..63) of Cb's Pass B so wave 1
+  runs Y HH0 in parallel with Cb HH0 instead of stalling at the next
+  component's barrier while wave 0 runs HH0 alone.
+
+Verified bit-identical decoded R16 FNV-1a hashes across 4K 4:2:0/4:4:4
+SDR/HDR on Radeon 760M and RX 5700 XT, ctest 3/3, and pyrowave-c-test.
+---
+ pyrowave_encoder.cpp              |  15 +++-
+ shaders/analyze_rate_control.comp |  18 +++--
+ shaders/block_packing.comp        |  23 +++---
+ shaders/dwt_quant.comp            |  21 ++---
+ shaders/dwt_quant_rgb.comp        | 127 +++++++++++++++++++++---------
+ shaders/wavelet_quant.comp        |  21 ++---
+ 6 files changed, 135 insertions(+), 90 deletions(-)
+
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index dc99dbe..3218913 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -54,6 +54,7 @@ struct QuantizerPushData
+ 	int32_t block_offset;
+ 	int32_t block_stride;
+ 	float rdo_distortion_scale;
++	uint32_t block_count_8x8;
+ };
+ 
+ struct DWTQuantPushData
+@@ -67,6 +68,7 @@ struct DWTQuantPushData
+ 	ivec2 level_resolution;
+ 	ivec2 resolution_8x8_blocks;
+ 	int32_t block_stride;
++	uint32_t block_count_8x8;
+ };
+ 
+ static constexpr uint32_t MaxDispatchBands = 48;
+@@ -91,6 +93,7 @@ struct BlockPackingPushData
+ 	uint32_t total_wgs;
+ 	uint32_t dispatch_x;
+ 	uint32_t sequence_count;
++	uint32_t block_count_8x8;
+ };
+ 
+ struct AnalyzeRateControlPushData
+@@ -101,6 +104,7 @@ struct AnalyzeRateControlPushData
+ 	uint32_t num_blocks_aligned;
+ 	uint32_t block_index_shamt;
+ 	uint32_t frame_tag;
++	uint32_t block_count_8x8;
+ };
+ 
+ struct RDOperation
+@@ -234,7 +238,7 @@ void Encoder::Impl::init_block_meta()
+ 	info.domain = BufferDomain::Device;
+ 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+ 
+-	info.size = block_count_8x8 * sizeof(BlockStats);
++	info.size = 15u * size_t(block_count_8x8) * sizeof(QuantStats);
+ 	block_stat_buffer = device->create_buffer(info);
+ 	device->set_name(*block_stat_buffer, "block-stat-buffer");
+ 
+@@ -362,6 +366,7 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 	packing_push.total_wgs = total_packing_wgs;
+ 	packing_push.dispatch_x = dispatch_x;
+ 	packing_push.sequence_count = sequence_count;
++	packing_push.block_count_8x8 = uint32_t(block_count_8x8);
+ 	cmd.push_constants(&packing_push, 0, sizeof(packing_push));
+ 	cmd.dispatch(dispatch_x, dispatch_y, 1);
+ 
+@@ -442,6 +447,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	cmd.set_program(shaders.analyze_rate_control);
+ 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
++	cmd.set_storage_buffer(0, 3, *meta_buffer);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+ 	{
+@@ -463,6 +469,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
+ 	push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
+ 	push.frame_tag = rdo_epoch << 8u;
++	push.block_count_8x8 = uint32_t(block_count_8x8);
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 	cmd.dispatch(dispatch_x, dispatch_y, 1);
+ 
+@@ -530,6 +537,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 
+ 				push.block_offset = block_meta[component][level][band].block_offset_8x8;
+ 				push.block_stride = block_meta[component][level][band].block_stride_8x8;
++				push.block_count_8x8 = uint32_t(block_count_8x8);
+ 
+ 				cmd.push_constants(&push, 0, sizeof(push));
+ 
+@@ -696,6 +704,7 @@ bool Encoder::Impl::dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, floa
+ 			push.level_resolution = ivec2(int(level_width), int(level_height));
+ 			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
+ 			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
++			push.block_count_8x8 = uint32_t(block_count_8x8);
+ 
+ 			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
+ 			{
+@@ -801,7 +810,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
+ 		int32_t block_stride;
+ 		float dither_strength;
+ 		float range_scale;
+-		int32_t pad;
++		uint32_t block_count_8x8;
+ 	};
+ 
+ 	uint32_t flags = 0;
+@@ -985,6 +994,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
+ 	ubo->block_stride = block_meta[0][0][1].block_stride_8x8;
+ 	ubo->dither_strength = dither_strength;
+ 	ubo->range_scale = rgb.range_scale;
++	ubo->block_count_8x8 = uint32_t(block_count_8x8);
+ 
+ 	const int fused_components = fuse_chroma_444 ? NumComponents : 1;
+ 	for (int c = 0; c < fused_components; c++)
+@@ -1039,6 +1049,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
+ 			push.level_resolution = ivec2(int(level_width), int(level_height));
+ 			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
+ 			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
++			push.block_count_8x8 = uint32_t(block_count_8x8);
+ 
+ 			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
+ 			{
+diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
+index 7338076..3a24b51 100644
+--- a/shaders/analyze_rate_control.comp
++++ b/shaders/analyze_rate_control.comp
+@@ -35,17 +35,22 @@ struct QuantStats
+     uint16_t payload_cost;
+ };
+ 
+-struct BlockStats
++struct BlockMeta
+ {
+-    uint num_planes;
+-    QuantStats errors[15];
++    uint code_word;
++    uint offset;
+ };
+ 
+ layout(set = 0, binding = 1) readonly buffer SSBOBlockStats
+ {
+-    BlockStats stats[];
++    QuantStats errors[];
+ } block_stats;
+ 
++layout(set = 0, binding = 3) readonly buffer SSBOMeta
++{
++    BlockMeta meta[];
++} block_meta;
++
+ struct AnalyzeBandInfo
+ {
+     uvec4 wg_and_res8;   // x = wg_end, y = wg_x, z = res_8x8.x, w = res_8x8.y
+@@ -65,6 +70,7 @@ layout(push_constant) uniform Registers
+     uint num_blocks_aligned;
+     uint block_index_shamt;
+     uint frame_tag;
++    uint block_count_8x8;
+ } registers;
+ 
+ shared uint shared_rate_cost[16];
+@@ -177,7 +183,7 @@ void main()
+         block8x8_index.x;
+ 
+     if (block8x8_in_range)
+-        num_active_planes = block_stats.stats[block_index_8x8].num_planes;
++        num_active_planes = block_meta.meta[block_index_8x8].code_word >> 24u;
+ 
+     // Every subgroup of size >= 16 covers all 16 8x8 blocks, so subgroupMax is uniform across the WG.
+     uint max_planes = min(subgroupMax(num_active_planes), 14u);
+@@ -193,7 +199,7 @@ void main()
+ 
+         if (num_active_planes != 0u)
+         {
+-            QuantStats stats = block_stats.stats[block_index_8x8].errors[min(i, num_active_planes)];
++            QuantStats stats = block_stats.errors[min(i, num_active_planes) * registers.block_count_8x8 + uint(block_index_8x8)];
+             dist = float(stats.square_error);
+             cost = uint(stats.payload_cost);
+         }
+diff --git a/shaders/block_packing.comp b/shaders/block_packing.comp
+index 85c95c3..7722fce 100644
+--- a/shaders/block_packing.comp
++++ b/shaders/block_packing.comp
+@@ -65,15 +65,9 @@ struct QuantStats
+     uint16_t payload_cost;
+ };
+ 
+-struct BlockStats
+-{
+-    uint num_planes;
+-    QuantStats errors[15];
+-};
+-
+ layout(set = 0, binding = 4) readonly buffer SSBOBlockStats
+ {
+-    BlockStats stats[];
++    QuantStats errors[];
+ } block_stats;
+ 
+ layout(set = 0, binding = 5) readonly buffer RateControlQuant
+@@ -99,6 +93,7 @@ layout(push_constant) uniform Registers
+     uint total_wgs;
+     uint dispatch_x;
+     uint sequence_code;
++    uint block_count_8x8;
+ } registers;
+ 
+ uint compute_required_8x8_size(uint control_word)
+@@ -278,14 +273,13 @@ void main()
+         quant = 0;
+     }
+ 
++    int block_index_8x8 = 0;
+     if (in_range_8x8)
+     {
+-        int block_index = block_offset_8x8 +
++        block_index_8x8 = block_offset_8x8 +
+             block_stride_8x8 * block8x8_index.y +
+             block8x8_index.x;
+-        meta = block_meta.meta[block_index];
+-        uint num_planes = block_stats.stats[block_index].num_planes;
+-        num_bits_for_q = uint(block_stats.stats[block_index].errors[min(num_planes, quant)].payload_cost);
++        meta = block_meta.meta[block_index_8x8];
+     }
+     else
+     {
+@@ -294,6 +288,10 @@ void main()
+ 
+     uint code_word = quantize_code_word(meta.code_word, quant);
+     bool active_code_word = (code_word & 0xffffu) != 0;
++    if (active_code_word)
++    {
++        num_bits_for_q = uint(block_stats.errors[min(uint(quant), 14u) * registers.block_count_8x8 + uint(block_index_8x8)].payload_cost);
++    }
+ 
+     uvec4 code_word_ballot = subgroupBallot(active_code_word);
+     uint local_ballot = gl_SubgroupSize >= 64 && linear_block_32x32_index >= 2 ? code_word_ballot.y : code_word_ballot.x;
+@@ -375,10 +373,9 @@ void main()
+             if (in_planes != 0)
+                 in_planes++;
+ 
+-            uint sign_plane = uint(payload_data.data[input_offset]);
+-
+             if (out_planes != 0)
+             {
++                uint sign_plane = uint(payload_data.data[input_offset]);
+                 uint significant_mask = copy_bytes(output_offset, input_offset + 1, out_planes);
+                 append_sign_plane(linear_block_32x32_index, local_sign_offset, sign_plane, significant_mask);
+             }
+diff --git a/shaders/dwt_quant.comp b/shaders/dwt_quant.comp
+index 0e9d580..edb989a 100644
+--- a/shaders/dwt_quant.comp
++++ b/shaders/dwt_quant.comp
+@@ -32,13 +32,6 @@ struct BlockMeta
+     uint offset;
+ };
+ 
+-// Fit into 64 bytes.
+-struct BlockStats
+-{
+-    uint num_planes;
+-    QuantStats errors[15];
+-};
+-
+ layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+ {
+     BlockMeta meta[];
+@@ -46,7 +39,7 @@ layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+ 
+ layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
+ {
+-    BlockStats stats[];
++    QuantStats errors[];
+ } block_stats;
+ 
+ layout(set = 0, binding = 4) buffer Payloads
+@@ -71,6 +64,7 @@ layout(push_constant) uniform Registers
+     ivec2 level_resolution;
+     ivec2 resolution_8x8_blocks;
+     int block_stride;
++    uint block_count_8x8;
+ } registers;
+ 
+ uint local_index;
+@@ -329,8 +323,6 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+             block_meta.meta[block_index] = BlockMeta(0u, 0u);
+-            block_stats.stats[block_index].num_planes = 0u;
+-            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
+         }
+     }
+ 
+@@ -395,13 +387,12 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
+-    code_word |= merged_plane_code;
++    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
+ 
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+     {
+         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
+-        block_stats.stats[block_index].num_planes = uint(msb + 1);
+-        block_stats.stats[block_index].errors[0] = QuantStats(
++        block_stats.errors[block_index] = QuantStats(
+             float16_t(0.0),
+             uint16_t(encode_cost_late_bits0));
+     }
+@@ -437,7 +428,7 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+-            block_stats.stats[block_index].errors[q] = QuantStats(
++            block_stats.errors[uint(q) * registers.block_count_8x8 + block_index] = QuantStats(
+                 float16_t(min(square_error * rdo_inv_q2, 60000.0)),
+                 uint16_t(late_bits));
+         }
+@@ -445,7 +436,7 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
+ 
+     float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
++        block_stats.errors[uint(msb + 1) * registers.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+ 
+     uint byte_offset = uint(scan) + global_offset;
+     bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
+diff --git a/shaders/dwt_quant_rgb.comp b/shaders/dwt_quant_rgb.comp
+index e5eaafd..e0c6238 100644
+--- a/shaders/dwt_quant_rgb.comp
++++ b/shaders/dwt_quant_rgb.comp
+@@ -57,13 +57,6 @@ struct BlockMeta
+     uint offset;
+ };
+ 
+-// Fit into 64 bytes.
+-struct BlockStats
+-{
+-    uint num_planes;
+-    QuantStats errors[15];
+-};
+-
+ layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+ {
+     BlockMeta meta[];
+@@ -71,7 +64,7 @@ layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+ 
+ layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
+ {
+-    BlockStats stats[];
++    QuantStats errors[];
+ } block_stats;
+ 
+ layout(set = 0, binding = 4) buffer Payloads
+@@ -103,7 +96,7 @@ layout(set = 0, binding = 9) uniform UBO
+     int block_stride;
+     float dither_strength;
+     float range_scale;
+-    int _pad;
++    uint block_count_8x8;
+ } ubo;
+ 
+ uint local_index;
+@@ -601,30 +594,32 @@ float load_band_sample(int band, int sy, int sx, int gy, int gx)
+     return float((band & 2) != 0 ? v.y : v.x);
+ }
+ 
+-void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
+-{
+-    bool in_bounds = active_band && all(lessThan(block_index_8x8, ubo.resolution_8x8_blocks));
++#if PRECISION == 2
++#define HH_STASH_VEC4 vec4
++#else
++#define HH_STASH_VEC4 f16vec4
++#endif
++
++void load_band_block(int band, ivec2 s_coord, ivec2 g_coord, out vec4 texels0, out vec4 texels1)
++{
++    texels0 = vec4(
++        load_band_sample(band, s_coord.y + 0, s_coord.x + 0, g_coord.y + 0, g_coord.x + 0),
++        load_band_sample(band, s_coord.y + 1, s_coord.x + 0, g_coord.y + 1, g_coord.x + 0),
++        load_band_sample(band, s_coord.y + 0, s_coord.x + 1, g_coord.y + 0, g_coord.x + 1),
++        load_band_sample(band, s_coord.y + 1, s_coord.x + 1, g_coord.y + 1, g_coord.x + 1));
++    texels1 = vec4(
++        load_band_sample(band, s_coord.y + 0, s_coord.x + 2, g_coord.y + 0, g_coord.x + 2),
++        load_band_sample(band, s_coord.y + 1, s_coord.x + 2, g_coord.y + 1, g_coord.x + 2),
++        load_band_sample(band, s_coord.y + 0, s_coord.x + 3, g_coord.y + 0, g_coord.x + 3),
++        load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
++}
+ 
++void quantize_band_loaded(bool in_bounds, int comp, int band, ivec2 block_index_8x8, vec4 texels0, vec4 texels1)
++{
+     float quant_res = ubo.quant_resolution[comp][band];
+     float rdo_scale = ubo.rdo_distortion_scale[comp][band];
+     int blk_offset = ubo.block_offset[comp][band];
+ 
+-    vec4 texels0 = vec4(0.0);
+-    vec4 texels1 = vec4(0.0);
+-    if (in_bounds)
+-    {
+-        texels0 = vec4(
+-            load_band_sample(band, s_coord.y + 0, s_coord.x + 0, g_coord.y + 0, g_coord.x + 0),
+-            load_band_sample(band, s_coord.y + 1, s_coord.x + 0, g_coord.y + 1, g_coord.x + 0),
+-            load_band_sample(band, s_coord.y + 0, s_coord.x + 1, g_coord.y + 0, g_coord.x + 1),
+-            load_band_sample(band, s_coord.y + 1, s_coord.x + 1, g_coord.y + 1, g_coord.x + 1));
+-        texels1 = vec4(
+-            load_band_sample(band, s_coord.y + 0, s_coord.x + 2, g_coord.y + 0, g_coord.x + 2),
+-            load_band_sample(band, s_coord.y + 1, s_coord.x + 2, g_coord.y + 1, g_coord.x + 2),
+-            load_band_sample(band, s_coord.y + 0, s_coord.x + 3, g_coord.y + 0, g_coord.x + 3),
+-            load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
+-    }
+-
+     precise vec4 scaled_texels0 = texels0 * quant_res;
+     precise vec4 scaled_texels1 = texels1 * quant_res;
+     uvec4 sign_bits0 = uvec4(lessThan(scaled_texels0, vec4(0.0))) << uvec4(0, 1, 2, 3);
+@@ -655,8 +650,6 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+             block_meta.meta[block_index] = BlockMeta(0u, 0u);
+-            block_stats.stats[block_index].num_planes = 0u;
+-            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
+         }
+     }
+ 
+@@ -721,13 +714,12 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
+-    code_word |= merged_plane_code;
++    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
+ 
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+     {
+         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
+-        block_stats.stats[block_index].num_planes = uint(msb + 1);
+-        block_stats.stats[block_index].errors[0] = QuantStats(
++        block_stats.errors[block_index] = QuantStats(
+             float16_t(0.0),
+             uint16_t(encode_cost_late_bits0));
+     }
+@@ -763,7 +755,7 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0u)
+         {
+-            block_stats.stats[block_index].errors[q] = QuantStats(
++            block_stats.errors[uint(q) * ubo.block_count_8x8 + block_index] = QuantStats(
+                 float16_t(min(square_error * rdo_inv_q2, 60000.0)),
+                 uint16_t(late_bits));
+         }
+@@ -771,7 +763,7 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+ 
+     float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
++        block_stats.errors[uint(msb + 1) * ubo.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+ 
+     uint byte_offset = uint(scan) + global_offset;
+     bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
+@@ -805,7 +797,11 @@ void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8,
+     }
+ }
+ 
++#if FUSE_CHROMA_444
++void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id, inout HH_STASH_VEC4 y_hh0, inout HH_STASH_VEC4 y_hh1)
++#else
+ void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id)
++#endif
+ {
+     // Horizontal transform reads Y from shared_block or Cb/Cr directly from shared_chroma,
+     // then synchronizes before writing transposed results into shared_block.
+@@ -843,12 +839,64 @@ void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord
+     }
+ 
+     // Pass A: band 1 (HL0) on threads 0..31, band 2 (LH0) on threads 32..63.
+-    quantize_band(true, comp, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
++    bool in_bounds = all(lessThan(block_index, ubo.resolution_8x8_blocks));
++    int pass_a_band = half_id == 0u ? 1 : 2;
++    vec4 t0 = vec4(0.0), t1 = vec4(0.0);
++    if (in_bounds)
++        load_band_block(pass_a_band, s_coord, g_coord, t0, t1);
++    quantize_band_loaded(in_bounds, comp, pass_a_band, block_index, t0, t1);
+ 
+-    // Pass B: band 3 (HH0) on threads 0..31.
++#if FUSE_CHROMA_444
++    // Defer Y's HH0 to pair with Cb's HH0 on wave 1 (threads 32..63) so wave 1
++    // never stalls at the next component's barrier waiting on wave 0's Pass B.
++    if (comp == 0)
++    {
++        if (half_id != 0u && in_bounds)
++        {
++            vec4 hh0, hh1;
++            load_band_block(3, s_coord, g_coord, hh0, hh1);
++            y_hh0 = HH_STASH_VEC4(hh0);
++            y_hh1 = HH_STASH_VEC4(hh1);
++        }
++    }
++    else if (comp == 1)
++    {
++        vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
++        if (in_bounds)
++        {
++            if (half_id == 0u)
++                load_band_block(3, s_coord, g_coord, hh0, hh1);
++            else
++            {
++                hh0 = vec4(y_hh0);
++                hh1 = vec4(y_hh1);
++            }
++        }
++        quantize_band_loaded(in_bounds, half_id == 0u ? 1 : 0, 3, block_index, hh0, hh1);
++    }
++    else
++    {
++        bool pass_b_active = (half_id == 0u);
++        if (gl_SubgroupSize > 32u || pass_b_active)
++        {
++            bool pb_bounds = pass_b_active && in_bounds;
++            vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
++            if (pb_bounds)
++                load_band_block(3, s_coord, g_coord, hh0, hh1);
++            quantize_band_loaded(pb_bounds, 2, 3, block_index, hh0, hh1);
++        }
++    }
++#else
+     bool pass_b_active = (half_id == 0u);
+     if (gl_SubgroupSize > 32u || pass_b_active)
+-        quantize_band(pass_b_active, comp, 3, block_index, s_coord, g_coord);
++    {
++        bool pb_bounds = pass_b_active && in_bounds;
++        vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
++        if (pb_bounds)
++            load_band_block(3, s_coord, g_coord, hh0, hh1);
++        quantize_band_loaded(pb_bounds, comp, 3, block_index, hh0, hh1);
++    }
++#endif
+ }
+ 
+ void main()
+@@ -871,10 +919,11 @@ void main()
+     ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
+ 
+ #if FUSE_CHROMA_444
++    HH_STASH_VEC4 y_hh0 = HH_STASH_VEC4(0.0), y_hh1 = HH_STASH_VEC4(0.0);
+     [[dont_unroll]]
+     for (int comp = 0; comp < 3; comp++)
+     {
+-        process_component(comp, block_index, s_coord, g_coord, half_id);
++        process_component(comp, block_index, s_coord, g_coord, half_id, y_hh0, y_hh1);
+     }
+ #else
+     process_component(0, block_index, s_coord, g_coord, half_id);
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+index d6bc611..e60f8b5 100644
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -32,13 +32,6 @@ struct BlockMeta
+     uint offset;
+ };
+ 
+-// Fit into 64 bytes.
+-struct BlockStats
+-{
+-    uint num_planes;
+-    QuantStats errors[15];
+-};
+-
+ layout(set = 0, binding = 1) writeonly buffer SSBOMeta
+ {
+     BlockMeta meta[];
+@@ -46,7 +39,7 @@ layout(set = 0, binding = 1) writeonly buffer SSBOMeta
+ 
+ layout(set = 0, binding = 2) writeonly buffer SSBOBlockStats
+ {
+-    BlockStats stats[];
++    QuantStats errors[];
+ } block_stats;
+ 
+ layout(set = 0, binding = 3) buffer Payloads
+@@ -67,6 +60,7 @@ layout(push_constant) uniform Registers
+     int block_offset;
+     int block_stride;
+     float rdo_distortion_scale;
++    uint block_count_8x8;
+ } registers;
+ 
+ float max4(vec4 v)
+@@ -196,8 +190,6 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+         if ((gl_SubgroupInvocationID & 7) == 0)
+         {
+             block_meta.meta[block_index] = BlockMeta(0, 0);
+-            block_stats.stats[block_index].num_planes = 0;
+-            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
+         }
+         return;
+     }
+@@ -226,13 +218,12 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
+     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
+-    code_word |= merged_plane_code;
++    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
+ 
+     if ((gl_SubgroupInvocationID & 7u) == 0u)
+     {
+         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
+-        block_stats.stats[block_index].num_planes = msb + 1;
+-        block_stats.stats[block_index].errors[0] = QuantStats(
++        block_stats.errors[block_index] = QuantStats(
+             float16_t(0.0), // We don't care about distortion from 0 quant since we've already made that decision.
+             uint16_t(result.encode_cost_late_bits));
+     }
+@@ -244,7 +235,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0)
+         {
+-            block_stats.stats[block_index].errors[q] = QuantStats(
++            block_stats.errors[uint(q) * registers.block_count_8x8 + block_index] = QuantStats(
+                 float16_t(min(square_error, 60000.0)),
+                 uint16_t(quant_result.encode_cost_late_bits));
+         }
+@@ -255,7 +246,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+     float square_error = subgroupClusteredAdd(
+         (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * registers.rdo_distortion_scale * inv_quant_squared, 8);
+     if ((gl_SubgroupInvocationID & 7u) == 0)
+-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
++        block_stats.errors[uint(msb + 1) * registers.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+ 
+     uint byte_offset = scan + global_offset;
+     bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;

@@ -20,7 +20,7 @@ extern "C" {
 // Upstream froze the API/ABI at 1.0. Minor versions above that are additions
 // carried by Pyroshine's patch series (color metadata, overlay layers).
 #define PYROWAVE_API_VERSION_MAJOR 1
-#define PYROWAVE_API_VERSION_MINOR 1
+#define PYROWAVE_API_VERSION_MINOR 2
 #define PYROWAVE_API_VERSION_PATCH 0
 
 #if !defined(PYROWAVE_PUBLIC_API)
@@ -68,6 +68,7 @@ typedef struct pyrowave_decoder_opaque *pyrowave_decoder;
 typedef struct pyrowave_device_opaque *pyrowave_device;
 typedef struct pyrowave_sync_object_opaque *pyrowave_sync_object;
 typedef struct pyrowave_image_opaque *pyrowave_image;
+typedef struct pyrowave_decode_target_opaque *pyrowave_decode_target;
 
 // Used to dynamically detect any API/ABI incompatibility.
 // This entry point is stable.
@@ -677,6 +678,22 @@ pyrowave_encoder_get_mapped_raw_bitstream(
 		pyrowave_encoder encoder, const void **mapped_bitstream, size_t *mapped_bitstream_size,
 		const void **mapped_metadata, size_t *mapped_metadata_size);
 
+// Pyroshine addition (API 1.2). Returns the persistently mapped bitstream
+// produced by the coarse-first two-pass block packer (`coarse_words` at word
+// offset 0, followed contiguously by detail blocks up to `total_words`), the
+// active block count, and `record_start_bits` (1 bit per u32 bitstream word
+// where a block record begins).
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_encoder_get_mapped_record_frame(
+		pyrowave_encoder encoder,
+		const void **mapped_bitstream,
+		size_t *mapped_bitstream_size,
+		uint32_t *coarse_words,
+		uint32_t *total_words,
+		uint32_t *non_zero_blocks,
+		const uint32_t **record_start_bits,
+		size_t *record_start_words);
+
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_encoder_get_num_active_blocks(pyrowave_encoder encoder, int bands, size_t *num_active_blocks);
 
@@ -743,6 +760,18 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
                                    const pyrowave_gpu_sync_operation *acquire,
                                    const pyrowave_gpu_sync_operation *release,
                                    const pyrowave_gpu_buffers *buffers);
+
+// Wrap an output plane set once so its Vulkan image views can be reused across frames.
+// A command buffer must be set on pyrowave_device when calling pyrowave_decoder_decode_target(),
+// with the same external synchronization requirements as pyrowave_decoder_decode_gpu_buffer().
+// The underlying images must remain alive until the target is destroyed and GPU work has completed.
+// Use the target only with the decoder that created it, and destroy it before the decoder and device.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decode_target_create(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers,
+                              pyrowave_decode_target *target);
+PYROWAVE_PUBLIC_API void pyrowave_decode_target_destroy(pyrowave_decode_target target);
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_decode_target(pyrowave_decoder decoder, pyrowave_decode_target target);
 
 // A command buffer must not be set on pyrowave_device.
 PYROWAVE_PUBLIC_API pyrowave_result

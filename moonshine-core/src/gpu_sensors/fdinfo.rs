@@ -6,12 +6,18 @@
 //! see the kernel's `Documentation/gpu/drm-usage-stats.rst`. Duplicated or
 //! inherited descriptors share a client ID and are counted once.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::mem::MaybeUninit;
+use std::path::Path;
 use std::time::Duration;
 
 use moonshine_management::dto::GpuProcessStats;
+use rustix::fs::{RawDir, readlinkat_raw};
 
-use super::{ProcessGroup, process_stats};
+use super::{ProcessGroup, intern_engine, process_stats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Counter {
@@ -21,25 +27,74 @@ enum Counter {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Client {
-	counters: HashMap<String, Counter>,
-	capacity: HashMap<String, u64>,
+	counters: Vec<(Cow<'static, str>, Counter)>,
+	capacity: Vec<(Cow<'static, str>, u64)>,
 	vram_bytes: Option<u64>,
+}
+
+impl Client {
+	fn clear(&mut self) {
+		self.counters.clear();
+		self.capacity.clear();
+		self.vram_bytes = None;
+	}
+
+	fn set_counter(&mut self, engine: Cow<'static, str>, counter: Counter) {
+		if let Some((_, existing)) = self.counters.iter_mut().find(|(name, _)| *name == engine) {
+			*existing = counter;
+		} else {
+			self.counters.push((engine, counter));
+		}
+	}
+
+	fn counter(&self, engine: &str) -> Option<Counter> {
+		self.counters
+			.iter()
+			.find_map(|(name, value)| (name.as_ref() == engine).then_some(*value))
+	}
+
+	fn set_capacity(&mut self, engine: Cow<'static, str>, cap: u64) {
+		if let Some((_, existing)) = self.capacity.iter_mut().find(|(name, _)| *name == engine) {
+			*existing = cap;
+		} else {
+			self.capacity.push((engine, cap));
+		}
+	}
+
+	fn capacity(&self, engine: &str) -> u64 {
+		self.capacity
+			.iter()
+			.find_map(|(name, cap)| (name.as_ref() == engine).then_some(*cap))
+			.unwrap_or(1)
+	}
 }
 
 /// One parsed fdinfo file of a DRM client.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
 	client_id: u64,
-	pdev: Option<String>,
 	client: Client,
 }
 
-fn parse(text: &str) -> Option<Entry> {
+enum ParseOutcome {
+	Matched(u64),
+	OtherDevice,
+	Invalid,
+}
+
+fn parse_into(
+	text: &str,
+	target_pdev: Option<&str>,
+	client: &mut Client,
+	cycles_buf: &mut Vec<(Cow<'static, str>, u64)>,
+	totals_buf: &mut Vec<(Cow<'static, str>, u64)>,
+) -> ParseOutcome {
+	client.clear();
+	cycles_buf.clear();
+	totals_buf.clear();
 	let mut client_id = None;
-	let mut pdev = None;
-	let mut client = Client::default();
-	let mut cycles = HashMap::new();
-	let mut totals = HashMap::new();
+	let mut pdev_matched = target_pdev.is_none();
+	let mut pdev_seen = false;
 	for line in text.lines() {
 		let Some((key, value)) = line.split_once(':') else {
 			continue;
@@ -49,22 +104,28 @@ fn parse(text: &str) -> Option<Entry> {
 		if key == "drm-client-id" {
 			client_id = number();
 		} else if key == "drm-pdev" {
-			pdev = Some(value.to_string());
+			pdev_seen = true;
+			if let Some(target) = target_pdev {
+				if value != target {
+					return ParseOutcome::OtherDevice;
+				}
+				pdev_matched = true;
+			}
 		} else if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
 			if let Some(capacity) = number() {
-				client.capacity.insert(engine.to_string(), capacity.max(1));
+				client.set_capacity(intern_engine(engine), capacity.max(1));
 			}
 		} else if let Some(engine) = key.strip_prefix("drm-engine-") {
 			if let Some(nanos) = number().filter(|_| value.ends_with("ns")) {
-				client.counters.insert(engine.to_string(), Counter::Nanos(nanos));
+				client.set_counter(intern_engine(engine), Counter::Nanos(nanos));
 			}
 		} else if let Some(engine) = key.strip_prefix("drm-total-cycles-") {
 			if let Some(total) = number() {
-				totals.insert(engine.to_string(), total);
+				totals_buf.push((intern_engine(engine), total));
 			}
 		} else if let Some(engine) = key.strip_prefix("drm-cycles-") {
 			if let Some(count) = number() {
-				cycles.insert(engine.to_string(), count);
+				cycles_buf.push((intern_engine(engine), count));
 			}
 		} else if key.starts_with("drm-resident-vram")
 			&& let Some(bytes) = memory(value)
@@ -72,9 +133,12 @@ fn parse(text: &str) -> Option<Entry> {
 			client.vram_bytes = Some(client.vram_bytes.unwrap_or(0) + bytes);
 		}
 	}
-	for (engine, count) in cycles {
-		if let Some(total) = totals.get(&engine) {
-			client.counters.insert(
+	if target_pdev.is_some() && pdev_seen && !pdev_matched {
+		return ParseOutcome::OtherDevice;
+	}
+	for (engine, count) in cycles_buf.drain(..) {
+		if let Some((_, total)) = totals_buf.iter().find(|(name, _)| *name == engine) {
+			client.set_counter(
 				engine,
 				Counter::Cycles {
 					cycles: count,
@@ -83,11 +147,25 @@ fn parse(text: &str) -> Option<Entry> {
 			);
 		}
 	}
-	Some(Entry {
-		client_id: client_id?,
-		pdev,
-		client,
-	})
+	match client_id {
+		Some(id) => ParseOutcome::Matched(id),
+		None => ParseOutcome::Invalid,
+	}
+}
+
+#[cfg(test)]
+fn parse(text: &str) -> Option<(u64, Option<String>, Client)> {
+	let pdev = text.lines().find_map(|line| {
+		let (key, value) = line.split_once(':')?;
+		(key == "drm-pdev").then(|| value.trim().to_string())
+	});
+	let mut client = Client::default();
+	let mut cycles = Vec::new();
+	let mut totals = Vec::new();
+	match parse_into(text, None, &mut client, &mut cycles, &mut totals) {
+		ParseOutcome::Matched(client_id) => Some((client_id, pdev, client)),
+		ParseOutcome::OtherDevice | ParseOutcome::Invalid => None,
+	}
 }
 
 /// `<n>`, `<n> KiB`, `<n> MiB` or `<n> GiB`.
@@ -104,10 +182,35 @@ fn memory(value: &str) -> Option<u64> {
 	Some(amount.saturating_mul(unit))
 }
 
-/// Remembers each client's counters between samples.
+/// Full `/proc/<pid>/fd` scans run on first sight of a PID, whenever a cached
+/// descriptor disappears or stops reporting DRM fdinfo, and every
+/// `FD_RESCAN_INTERVAL` samples so a long-lived process opening a new DRM
+/// device later is still discovered without scanning thousands of non-DRM FDs
+/// on every sample.
+const FD_RESCAN_INTERVAL: u8 = 10;
+
+struct CachedPid {
+	fds: Vec<u32>,
+	age: u8,
+}
+
+/// Remembers each client's counters, known DRM descriptors, and reusable
+/// scratch buffers between samples so steady-state polling does not reallocate.
 pub(super) struct Tracker {
 	pci_address: Option<String>,
 	previous: HashMap<(&'static str, u64), Client>,
+	current: HashMap<(&'static str, u64), Client>,
+	seen: HashMap<u64, &'static str>,
+	active_pids: HashSet<u32>,
+	client_pool: Vec<Client>,
+	pid_fds: HashMap<u32, CachedPid>,
+	entries_buf: Vec<Entry>,
+	cycles_buf: Vec<(Cow<'static, str>, u64)>,
+	totals_buf: Vec<(Cow<'static, str>, u64)>,
+	busy_buf: Vec<(Cow<'static, str>, f64)>,
+	info_path: String,
+	path_buf: String,
+	text_buf: String,
 }
 
 impl Tracker {
@@ -115,30 +218,119 @@ impl Tracker {
 		Self {
 			pci_address,
 			previous: HashMap::new(),
+			current: HashMap::new(),
+			seen: HashMap::new(),
+			active_pids: HashSet::new(),
+			client_pool: Vec::new(),
+			pid_fds: HashMap::new(),
+			entries_buf: Vec::new(),
+			cycles_buf: Vec::new(),
+			totals_buf: Vec::new(),
+			busy_buf: Vec::new(),
+			info_path: String::with_capacity(64),
+			path_buf: String::with_capacity(64),
+			text_buf: String::with_capacity(1024),
 		}
 	}
 
 	/// GPU use of each group with a DRM client on this device. Engine shares
 	/// need a previous sample `elapsed` ago and are empty on the first.
 	pub(super) fn sample(&mut self, groups: &[ProcessGroup], elapsed: Option<Duration>) -> Vec<GpuProcessStats> {
-		let mut seen: HashMap<u64, &'static str> = HashMap::new();
-		let mut current: HashMap<(&'static str, u64), Client> = HashMap::new();
+		self.sample_from(Path::new("/proc"), groups, elapsed)
+	}
+
+	fn sample_from(
+		&mut self,
+		proc_root: &Path,
+		groups: &[ProcessGroup],
+		elapsed: Option<Duration>,
+	) -> Vec<GpuProcessStats> {
+		self.seen.clear();
+		for (_, client) in self.current.drain() {
+			self.client_pool.push(client);
+		}
+		self.active_pids.clear();
+		let proc_root_str = proc_root.to_string_lossy();
 		for group in groups {
-			for pid in &group.pids {
-				for entry in drm_entries(*pid) {
-					if self.pci_address.is_some() && entry.pdev.is_some() && entry.pdev != self.pci_address {
-						continue;
-					}
+			for &pid in &group.pids {
+				self.active_pids.insert(pid);
+				self.read_pid_entries(&proc_root_str, pid);
+				for entry in self.entries_buf.drain(..) {
 					// A client shared between groups is attributed to the first.
-					if *seen.entry(entry.client_id).or_insert(group.role) == group.role {
-						current.insert((group.role, entry.client_id), entry.client);
+					if *self.seen.entry(entry.client_id).or_insert(group.role) == group.role {
+						if let Some(old) = self.current.insert((group.role, entry.client_id), entry.client) {
+							self.client_pool.push(old);
+						}
+					} else {
+						self.client_pool.push(entry.client);
 					}
 				}
 			}
 		}
-		let stats = shares(groups, &self.previous, &current, elapsed);
-		self.previous = current;
+		let active_pids = &self.active_pids;
+		self.pid_fds.retain(|pid, _| active_pids.contains(pid));
+		let stats = shares(groups, &self.previous, &self.current, elapsed, &mut self.busy_buf);
+		std::mem::swap(&mut self.previous, &mut self.current);
 		stats
+	}
+
+	fn read_pid_entries(&mut self, proc_root: &str, pid: u32) {
+		self.entries_buf.clear();
+		let target_pdev = self.pci_address.as_deref();
+		if let Some(cached) = self.pid_fds.get_mut(&pid)
+			&& cached.age < FD_RESCAN_INTERVAL
+		{
+			cached.age = cached.age.saturating_add(1);
+			if cached.fds.is_empty() {
+				return;
+			}
+			let mut valid = true;
+			for &fd in &cached.fds {
+				self.path_buf.clear();
+				let _ = write!(&mut self.path_buf, "{proc_root}/{pid}/fdinfo/{fd}");
+				let mut client = self.client_pool.pop().unwrap_or_default();
+				match read_fdinfo_entry(
+					&self.path_buf,
+					target_pdev,
+					&mut self.text_buf,
+					&mut client,
+					&mut self.cycles_buf,
+					&mut self.totals_buf,
+				) {
+					ParseOutcome::Matched(client_id) => {
+						self.entries_buf.push(Entry { client_id, client });
+					},
+					ParseOutcome::OtherDevice => {
+						self.client_pool.push(client);
+					},
+					ParseOutcome::Invalid => {
+						self.client_pool.push(client);
+						valid = false;
+						break;
+					},
+				}
+			}
+			if valid {
+				return;
+			}
+			for entry in self.entries_buf.drain(..) {
+				self.client_pool.push(entry.client);
+			}
+		}
+
+		self.path_buf.clear();
+		let _ = write!(&mut self.path_buf, "{proc_root}/{pid}");
+		let fds = scan_drm_entries(
+			&self.path_buf,
+			target_pdev,
+			&mut self.info_path,
+			&mut self.text_buf,
+			&mut self.cycles_buf,
+			&mut self.totals_buf,
+			&mut self.client_pool,
+			&mut self.entries_buf,
+		);
+		self.pid_fds.insert(pid, CachedPid { fds, age: 1 });
 	}
 }
 
@@ -147,18 +339,20 @@ fn shares(
 	previous: &HashMap<(&'static str, u64), Client>,
 	current: &HashMap<(&'static str, u64), Client>,
 	elapsed: Option<Duration>,
+	busy_buf: &mut Vec<(Cow<'static, str>, f64)>,
 ) -> Vec<GpuProcessStats> {
 	let elapsed_ns = elapsed.map_or(0, |elapsed| elapsed.as_nanos() as u64);
 	groups
 		.iter()
 		.filter_map(|group| {
-			let clients: Vec<_> = current.iter().filter(|((role, _), _)| *role == group.role).collect();
-			if clients.is_empty() {
-				return None;
-			}
-			let mut busy: HashMap<String, f64> = HashMap::new();
+			busy_buf.clear();
 			let mut vram = None;
-			for (key, client) in clients {
+			let mut found = false;
+			for (key, client) in current {
+				if key.0 != group.role {
+					continue;
+				}
+				found = true;
 				if let Some(bytes) = client.vram_bytes {
 					vram = Some(vram.unwrap_or(0) + bytes);
 				}
@@ -166,10 +360,10 @@ fn shares(
 					continue;
 				};
 				for (engine, counter) in &client.counters {
-					let capacity = client.capacity.get(engine).copied().unwrap_or(1) as f64;
-					let share = match (before.counters.get(engine), counter) {
-						(Some(Counter::Nanos(then)), Counter::Nanos(now)) if elapsed_ns > 0 && now >= then => {
-							(now - then) as f64 * 100.0 / elapsed_ns as f64
+					let capacity = client.capacity(engine) as f64;
+					let share = match (before.counter(engine), counter) {
+						(Some(Counter::Nanos(then)), Counter::Nanos(now)) if elapsed_ns > 0 && *now >= then => {
+							(*now - then) as f64 * 100.0 / elapsed_ns as f64
 						},
 						(
 							Some(Counter::Cycles {
@@ -177,28 +371,116 @@ fn shares(
 								total: then_total,
 							}),
 							Counter::Cycles { cycles: now, total },
-						) if total > then_total && now >= then => (now - then) as f64 * 100.0 / (total - then_total) as f64,
+						) if *total > then_total && *now >= then => (*now - then) as f64 * 100.0 / (*total - then_total) as f64,
 						_ => continue,
 					};
-					*busy.entry(engine.clone()).or_default() += share / capacity;
+					let delta = share / capacity;
+					if let Some((_, total)) = busy_buf.iter_mut().find(|(name, _)| name == engine) {
+						*total += delta;
+					} else {
+						busy_buf.push((engine.clone(), delta));
+					}
 				}
 			}
-			Some(process_stats(group, busy.into_iter().collect(), vram))
+			found.then(|| process_stats(group, std::mem::take(busy_buf), vram))
 		})
 		.collect()
 }
 
-/// The fdinfo of every DRM file `pid` has open. Unreadable processes (exited,
-/// or another user's) have none.
-fn drm_entries(pid: u32) -> Vec<Entry> {
-	let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+fn read_fdinfo_entry(
+	path: &str,
+	target_pdev: Option<&str>,
+	text_buf: &mut String,
+	client: &mut Client,
+	cycles_buf: &mut Vec<(Cow<'static, str>, u64)>,
+	totals_buf: &mut Vec<(Cow<'static, str>, u64)>,
+) -> ParseOutcome {
+	let Ok(mut file) = std::fs::File::open(path) else {
+		return ParseOutcome::Invalid;
+	};
+	text_buf.clear();
+	if file.read_to_string(text_buf).is_err() {
+		return ParseOutcome::Invalid;
+	}
+	parse_into(text_buf, target_pdev, client, cycles_buf, totals_buf)
+}
+
+/// The fdinfo and descriptor numbers of every DRM file a process has open.
+/// Unreadable processes (exited, or another user's) have none.
+#[allow(clippy::too_many_arguments)]
+fn scan_drm_entries(
+	process_str: &str,
+	target_pdev: Option<&str>,
+	info_path: &mut String,
+	text_buf: &mut String,
+	cycles_buf: &mut Vec<(Cow<'static, str>, u64)>,
+	totals_buf: &mut Vec<(Cow<'static, str>, u64)>,
+	client_pool: &mut Vec<Client>,
+	entries_out: &mut Vec<Entry>,
+) -> Vec<u32> {
+	info_path.clear();
+	let _ = write!(info_path, "{process_str}/fd");
+	let Ok(fds) = std::fs::File::open(info_path.as_str()) else {
 		return Vec::new();
 	};
-	fds.filter_map(Result::ok)
-		.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/")))
-		.filter_map(|fd| std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_str()?)).ok())
-		.filter_map(|text| parse(&text))
-		.collect()
+	// Games can have thousands of open files. Inspect just the device prefix
+	// relative to the directory, without allocating a path or target per fd.
+	const DRM: &[u8] = b"/dev/dri/";
+	let mut prefix = [0u8; DRM.len()];
+	let mut buf = [MaybeUninit::uninit(); 8192];
+	let mut dir = RawDir::new(&fds, &mut buf);
+	let mut drm_fds = Vec::new();
+	while let Some(Ok(fd)) = dir.next() {
+		let name = fd.file_name();
+		if name.to_bytes().starts_with(b".")
+			|| readlinkat_raw(&fds, name, &mut prefix) != Ok(DRM.len())
+			|| prefix != DRM
+		{
+			continue;
+		}
+		if let Ok(number) = name.to_str()
+			&& let Ok(fd_num) = number.parse::<u32>()
+		{
+			info_path.clear();
+			let _ = write!(info_path, "{process_str}/fdinfo/{fd_num}");
+			let mut client = client_pool.pop().unwrap_or_default();
+			match read_fdinfo_entry(info_path, target_pdev, text_buf, &mut client, cycles_buf, totals_buf) {
+				ParseOutcome::Matched(client_id) => {
+					drm_fds.push(fd_num);
+					entries_out.push(Entry { client_id, client });
+				},
+				ParseOutcome::OtherDevice => {
+					client_pool.push(client);
+					drm_fds.push(fd_num);
+				},
+				ParseOutcome::Invalid => {
+					client_pool.push(client);
+				},
+			}
+		}
+	}
+	drm_fds
+}
+
+#[cfg(test)]
+fn drm_entries(process: &Path) -> Vec<Entry> {
+	let mut info_path = String::new();
+	let mut text_buf = String::new();
+	let mut cycles_buf = Vec::new();
+	let mut totals_buf = Vec::new();
+	let mut client_pool = Vec::new();
+	let mut entries = Vec::new();
+	scan_drm_entries(
+		&process.to_string_lossy(),
+		None,
+		&mut info_path,
+		&mut text_buf,
+		&mut cycles_buf,
+		&mut totals_buf,
+		&mut client_pool,
+		&mut entries,
+	);
+	entries
 }
 
 #[cfg(test)]
@@ -215,27 +497,29 @@ mod tests {
 
 	#[test]
 	fn parses_engine_time_and_resident_vram() {
-		let entry = parse(AMDGPU).unwrap();
-		assert_eq!(entry.client_id, 64);
-		assert_eq!(entry.pdev.as_deref(), Some("0000:03:00.0"));
+		let (client_id, pdev, client) = parse(AMDGPU).unwrap();
+		assert_eq!(client_id, 64);
+		assert_eq!(pdev.as_deref(), Some("0000:03:00.0"));
 		assert_eq!(
-			entry.client.vram_bytes,
+			client.vram_bytes,
 			Some(256 << 20),
 			"drm-memory-vram is the legacy duplicate"
 		);
-		assert_eq!(entry.client.counters["gfx"], Counter::Nanos(1_000_000));
-		assert_eq!(entry.client.counters["enc"], Counter::Nanos(250_000));
+		assert_eq!(client.counter("gfx"), Some(Counter::Nanos(1_000_000)));
+		assert_eq!(client.counter("enc"), Some(Counter::Nanos(250_000)));
 
-		let entry = parse(XE).unwrap();
+		let (client_id, pdev, client) = parse(XE).unwrap();
+		assert_eq!(client_id, 7);
+		assert_eq!(pdev.as_deref(), Some("0000:00:02.0"));
 		assert_eq!(
-			entry.client.counters["rcs"],
-			Counter::Cycles {
+			client.counter("rcs"),
+			Some(Counter::Cycles {
 				cycles: 1000,
 				total: 10000
-			}
+			})
 		);
-		assert_eq!(entry.client.capacity["vcs"], 2);
-		assert_eq!(entry.client.vram_bytes, Some(4 << 20));
+		assert_eq!(client.capacity("vcs"), 2);
+		assert_eq!(client.vram_bytes, Some(4 << 20));
 
 		assert!(parse("pos:\t0\nflags:\t02\n").is_none(), "not a DRM file");
 	}
@@ -248,15 +532,15 @@ mod tests {
 		}
 	}
 
-	fn client(counters: &[(&str, Counter)], capacity: &[(&str, u64)]) -> Client {
+	fn client(counters: &[(&'static str, Counter)], capacity: &[(&'static str, u64)]) -> Client {
 		Client {
 			counters: counters
 				.iter()
-				.map(|(name, counter)| (name.to_string(), *counter))
+				.map(|&(name, counter)| (Cow::Borrowed(name), counter))
 				.collect(),
 			capacity: capacity
 				.iter()
-				.map(|(name, value)| (name.to_string(), *value))
+				.map(|&(name, value)| (Cow::Borrowed(name), value))
 				.collect(),
 			vram_bytes: Some(1 << 20),
 		}
@@ -298,12 +582,19 @@ mod tests {
 		);
 		current.insert(("pyroshine", 4), client(&[("vcs", Counter::Nanos(5))], &[]));
 
-		let stats = shares(&groups, &previous, &current, Some(Duration::from_secs(1)));
+		let mut busy_buf = Vec::new();
+		let stats = shares(
+			&groups,
+			&previous,
+			&current,
+			Some(Duration::from_secs(1)),
+			&mut busy_buf,
+		);
 		assert_eq!(stats.len(), 2);
 		assert_eq!(stats[0].role, "application");
 		assert_eq!(stats[0].engines.len(), 1);
 		assert_eq!(
-			(stats[0].engines[0].engine.as_str(), stats[0].engines[0].busy_percent),
+			(stats[0].engines[0].engine.as_ref(), stats[0].engines[0].busy_percent),
 			("gfx", 80.0)
 		);
 		assert_eq!(stats[0].vram_bytes, Some(2 << 20));
@@ -311,11 +602,45 @@ mod tests {
 		assert_eq!(stats[1].engines[0].class, "video");
 		assert_eq!(stats[1].vram_bytes, Some(2 << 20), "a new client counts towards memory");
 
-		let first = shares(&groups, &HashMap::new(), &current, None);
+		let first = shares(&groups, &HashMap::new(), &current, None, &mut busy_buf);
 		assert!(
 			first.iter().all(|group| group.engines.is_empty()),
 			"the first sample has no deltas"
 		);
+	}
+
+	#[test]
+	fn descriptor_scan_checks_the_full_device_prefix_and_rescans_reused_fds() {
+		use std::os::unix::fs::symlink;
+		let proc = tempfile::tempdir().unwrap();
+		let fds = proc.path().join("fd");
+		let info = proc.path().join("fdinfo");
+		std::fs::create_dir(&fds).unwrap();
+		std::fs::create_dir(&info).unwrap();
+		for (n, target) in [
+			"pipe:[45]",
+			"/dev/dri/renderD128",
+			"/dev/drivers",
+			"/dev/dri",
+			"/dev/dri/card0",
+		]
+		.into_iter()
+		.enumerate()
+		{
+			symlink(target, fds.join(n.to_string())).unwrap();
+			if n != 4 {
+				std::fs::write(info.join(n.to_string()), AMDGPU).unwrap();
+			}
+		}
+		let (id, _, client) = parse(AMDGPU).unwrap();
+		assert_eq!(drm_entries(proc.path()), [Entry { client_id: id, client }]);
+		std::fs::remove_file(fds.join("1")).unwrap();
+		symlink("socket:[123]", fds.join("1")).unwrap();
+		assert!(drm_entries(proc.path()).is_empty());
+		symlink("/dev/dri/card1", fds.join("5")).unwrap();
+		std::fs::write(info.join("5"), XE).unwrap();
+		let (id, _, client) = parse(XE).unwrap();
+		assert_eq!(drm_entries(proc.path()), [Entry { client_id: id, client }]);
 	}
 
 	#[test]
@@ -327,5 +652,48 @@ mod tests {
 		}];
 		let mut tracker = Tracker::new(None);
 		assert!(tracker.sample(&groups, None).is_empty());
+	}
+
+	#[test]
+	fn tracker_caches_drm_fds_rescans_on_invalidation_and_prunes_exited_pids() {
+		use std::os::unix::fs::symlink;
+		let root = tempfile::tempdir().unwrap();
+		let pid_dir = root.path().join("42");
+		let fds = pid_dir.join("fd");
+		let info = pid_dir.join("fdinfo");
+		std::fs::create_dir_all(&fds).unwrap();
+		std::fs::create_dir_all(&info).unwrap();
+		symlink("/dev/dri/renderD128", fds.join("7")).unwrap();
+		std::fs::write(info.join("7"), AMDGPU).unwrap();
+
+		let groups = [ProcessGroup {
+			role: "application",
+			label: "Game".into(),
+			pids: vec![42],
+		}];
+		let mut tracker = Tracker::new(Some("0000:03:00.0".into()));
+		let first = tracker.sample_from(root.path(), &groups, None);
+		assert_eq!(first.len(), 1);
+		assert_eq!(first[0].vram_bytes, Some(256 << 20));
+
+		// Remove fd/ to prove the next sample reads fdinfo/7 directly from cache.
+		std::fs::remove_dir_all(&fds).unwrap();
+		let cached = tracker.sample_from(root.path(), &groups, Some(Duration::from_secs(1)));
+		assert_eq!(cached.len(), 1);
+		assert_eq!(cached[0].vram_bytes, Some(256 << 20));
+
+		// Invalidate fd 7 (non-DRM fdinfo) and add fd 9; tracker must rescan fd/.
+		std::fs::create_dir_all(&fds).unwrap();
+		std::fs::write(info.join("7"), "pos:\t0\nflags:\t02\n").unwrap();
+		symlink("/dev/dri/renderD128", fds.join("9")).unwrap();
+		std::fs::write(info.join("9"), AMDGPU).unwrap();
+		let rescanned = tracker.sample_from(root.path(), &groups, Some(Duration::from_secs(1)));
+		assert_eq!(rescanned.len(), 1);
+		assert_eq!(tracker.pid_fds[&42].fds, vec![9]);
+
+		// Exited PID is pruned from the descriptor cache.
+		let empty = tracker.sample_from(root.path(), &[], Some(Duration::from_secs(1)));
+		assert!(empty.is_empty());
+		assert!(tracker.pid_fds.is_empty());
 	}
 }

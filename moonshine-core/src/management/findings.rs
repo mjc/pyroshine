@@ -382,7 +382,7 @@ mod tests {
 		bitrate_bps: 50_000_000,
 	};
 
-	fn stage(id: &str, p50_ms: f64, p95_ms: f64) -> StageStats {
+	fn stage(id: &'static str, p50_ms: f64, p95_ms: f64) -> StageStats {
 		StageStats {
 			id: id.into(),
 			label: match id {
@@ -453,16 +453,17 @@ mod tests {
 
 	fn gpu(busy: f64, encoder: Option<f64>, application_gfx: f64, pyroshine_compute: f64) -> GpuStats {
 		use moonshine_management::dto::{GpuEngineStats, GpuProcessStats};
-		let group = |role: &str, engine: &str, class: &str, busy_percent: f64| GpuProcessStats {
-			role: role.into(),
-			label: role.into(),
-			engines: vec![GpuEngineStats {
-				engine: engine.into(),
-				class: class.into(),
-				busy_percent,
-			}],
-			vram_bytes: None,
-		};
+		let group =
+			|role: &'static str, engine: &'static str, class: &'static str, busy_percent: f64| GpuProcessStats {
+				role: role.into(),
+				label: role.into(),
+				engines: vec![GpuEngineStats {
+					engine: engine.into(),
+					class: class.into(),
+					busy_percent,
+				}],
+				vram_bytes: None,
+			};
 		GpuStats {
 			driver: "amdgpu".into(),
 			source: "sysfs".into(),

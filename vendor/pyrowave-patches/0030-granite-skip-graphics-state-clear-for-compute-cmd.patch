@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Thu, 31 Dec 2026 19:00:00 -0700
+Subject: [PATCH] Skip unused graphics-state clears for compute command buffers
+
+Compute command buffers cannot enter render passes or issue graphics commands.
+Skip the graphics-only state clears for AsyncCompute command buffers while
+leaving shared descriptor binding state initialization in place.
+---
+ checkout_granite.sh                         |  2 +-
+ patches/granite-skip-graphics-state-clear-for-compute-cmd.patch | 32 +++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+ create mode 100644 patches/granite-skip-graphics-state-clear-for-compute-cmd.patch
+
+diff --git a/checkout_granite.sh b/checkout_granite.sh
+index e3c1f2c..a5b911a 100755
+--- a/checkout_granite.sh
++++ b/checkout_granite.sh
+@@ -39,3 +39,3 @@
+-for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch granite-disable-bda-for-video.patch; do
++for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch granite-cache-format-properties.patch granite-disable-bda-for-video.patch granite-skip-graphics-state-clear-for-compute-cmd.patch; do
+ 	git apply -p2 "../patches/$name" || exit 1
+ done
+diff --git a/patches/granite-skip-graphics-state-clear-for-compute-cmd.patch b/patches/granite-skip-graphics-state-clear-for-compute-cmd.patch
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/patches/granite-skip-graphics-state-clear-for-compute-cmd.patch
+@@ -0,0 +1,32 @@
++diff --git a/Granite/vulkan/command_buffer.cpp b/Granite/vulkan/command_buffer.cpp
++index c7a020c2..215412b8 100644
++--- a/Granite/vulkan/command_buffer.cpp
+++++ b/Granite/vulkan/command_buffer.cpp
++@@ -68,8 +68,11 @@ CommandBuffer::CommandBuffer(Device *device_, VkCommandBuffer cmd_, VkPipelineCa
++ {
++ 	pipeline_state.cache = cache;
++ 	begin_compute();
++-	set_opaque_state();
++-	memset(&pipeline_state.static_state, 0, sizeof(pipeline_state.static_state));
+++	if (type != Type::AsyncCompute)
+++	{
+++		set_opaque_state();
+++		memset(&pipeline_state.static_state, 0, sizeof(pipeline_state.static_state));
+++	}
++ 	memset(&bindings, 0, sizeof(bindings));
++ 
++ 	// Set up extra state which PSO creation depends on implicitly.
++@@ -881,8 +884,11 @@ void CommandBuffer::begin_context()
++ 	pipeline_state.potential_static_state.internal_spec_constant_mask = 0;
++ 	memset(bindings.cookies, 0, sizeof(bindings.cookies));
++ 	memset(bindings.secondary_cookies, 0, sizeof(bindings.secondary_cookies));
++-	memset(&index_state, 0, sizeof(index_state));
++-	memset(vbo.buffers, 0, sizeof(vbo.buffers));
+++	if (type != Type::AsyncCompute)
+++	{
+++		memset(&index_state, 0, sizeof(index_state));
+++		memset(vbo.buffers, 0, sizeof(vbo.buffers));
+++	}
++ 
++ 	if (debug_channel_buffer)
++ 		set_storage_buffer(VULKAN_NUM_DESCRIPTOR_SETS - 1, VULKAN_NUM_BINDINGS - 1, *debug_channel_buffer);
+-- 
+2.56.1

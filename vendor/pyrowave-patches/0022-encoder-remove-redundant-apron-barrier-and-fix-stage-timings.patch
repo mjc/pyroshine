@@ -1,0 +1,85 @@
+From b6c29d86cbd7fa9f44b71b9a5be65a291918339d Mon Sep 17 00:00:00 2001
+From: Pyroshine <pyroshine@local>
+Date: Mon, 14 Dec 2026 23:56:36 -0700
+Subject: [PATCH] encoder: remove redundant apron barrier and report
+ per-accumulation stage timings
+
+Remove the redundant shared-memory barrier inside forward_transform4x2
+in dwt_quant.comp and dwt_quant_rgb.comp and merge the adjacent
+active_lane blocks: source apron rows [16..19] and transposed
+destination rows [0..15] are disjoint, and forward_transform8x2's
+barrier has already completed before forward_transform4x2 starts
+(matching decoder patch 0011 in idwt.comp).
+
+Factor the duplicate pow(y, vec3(m1)) expression in dwt_quant_rgb.comp's
+PQ OETF helper.
+
+Report report.time_per_accumulation in
+pyrowave_device_report_performance_stats instead of
+report.time_per_frame_context so per-frame pyrowave_image_destroy()
+frame-context pumps do not halve reported GPU stage timings.
+---
+ pyrowave_c.cpp             |  2 +-
+ shaders/dwt_quant.comp     |  5 -----
+ shaders/dwt_quant_rgb.comp | 10 +++-------
+ 3 files changed, 4 insertions(+), 13 deletions(-)
+
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index a2ffd9a..4dc9efa 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -299,7 +299,7 @@ void pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_m
+ 	device->device.timestamp_log([=](const std::string &tag, const TimestampIntervalReport &report)
+ 	{
+ 		char msg[256];
+-		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_frame_context * 1e3);
++		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_accumulation * 1e3);
+ 		cb(userdata, msg);
+ 	});
+ 
+diff --git a/shaders/dwt_quant.comp b/shaders/dwt_quant.comp
+index f30ab6b..0e9d580 100644
+--- a/shaders/dwt_quant.comp
++++ b/shaders/dwt_quant.comp
+@@ -213,12 +213,7 @@ void forward_transform4x2(bool active_lane, int y_offset)
+             values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+         for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+             values[i] += DELTA * (values[i - 1] + values[i + 1]);
+-    }
+-
+-    barrier();
+ 
+-    if (active_lane)
+-    {
+         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+         {
+             VEC2 a = values[2 * i + 0];
+diff --git a/shaders/dwt_quant_rgb.comp b/shaders/dwt_quant_rgb.comp
+index bfbfc3f..e5eaafd 100644
+--- a/shaders/dwt_quant_rgb.comp
++++ b/shaders/dwt_quant_rgb.comp
+@@ -213,8 +213,9 @@ f16vec4 apply_oetf(f16vec4 v)
+         const float c3 = 18.6875;
+         const float m1 = 0.1593017578125;
+         const float m2 = 78.84375;
+-        vec3 num = c1 + c2 * pow(y, vec3(m1));
+-        vec3 den = 1.0 + c3 * pow(y, vec3(m1));
++        vec3 y_m1 = pow(y, vec3(m1));
++        vec3 num = c1 + c2 * y_m1;
++        vec3 den = 1.0 + c3 * y_m1;
+         vec3 n = pow(num / den, vec3(m2));
+         v.rgb = f16vec3(n);
+     }
+@@ -538,12 +539,7 @@ void forward_transform4x2(int src_comp, bool active_lane, int y_offset)
+             values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+         for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+             values[i] += DELTA * (values[i - 1] + values[i + 1]);
+-    }
+-
+-    barrier();
+ 
+-    if (active_lane)
+-    {
+         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+         {
+             VEC2 a = values[2 * i + 0];

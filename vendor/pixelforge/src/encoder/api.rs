@@ -8,7 +8,7 @@ use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, RateControl, StreamColor};
+use super::{Codec, EncodeConfig, EncodeFuture, PacketBufferPool, RateControl, StreamColor};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -32,6 +32,7 @@ pub(crate) fn next_encoder_id() -> u64 {
 pub(crate) trait EncoderApi: Send {
     fn common(&self) -> &EncoderCommon;
     fn input_image(&self) -> vk::Image;
+    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>);
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
     fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
     fn flush(&mut self) -> Result<()>;
@@ -47,6 +48,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     }
     fn input_image(&self) -> vk::Image {
         CodecEncoder::input_image(self)
+    }
+    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
+        CodecEncoder::input_slot_handles(self)
     }
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
         CodecEncoder::encode_frame(self, input, sync)
@@ -161,6 +165,14 @@ impl Encoder {
         self.inner.common().input_image_extent
     }
 
+    /// Shared pool of recycled `Vec<u8>` readback buffers used by this
+    /// encoder's completion thread. Returning consumed [`super::EncodedPacket::data`]
+    /// buffers via [`PacketBufferPool::recycle`] avoids per-frame heap
+    /// allocations and page faults on large compressed frames.
+    pub fn packet_buffer_pool(&self) -> PacketBufferPool {
+        self.inner.common().pipeline.buffer_pool()
+    }
+
     /// The conversion this encoder picked for its source.
     pub fn conversion(&self) -> Conversion {
         self.conversion
@@ -258,8 +270,10 @@ impl Encoder {
                     .to_string(),
             ));
         }
+        let (image, storage_views) = self.inner.input_slot_handles();
         Ok(InputSlot {
-            image: self.inner.input_image(),
+            image,
+            storage_views,
             encoder: self.id,
             ticket: self.ticket,
         })

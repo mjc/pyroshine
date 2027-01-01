@@ -192,11 +192,12 @@ impl Profile for DualShock4 {
 		}
 	}
 
-	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
+	fn write_input_report(&mut self, state: &PadState, out: &mut [u8]) -> usize {
 		// The sensor timestamp counts in units of 16/3 µs.
 		let timestamp = ((self.start.elapsed().as_micros() * 3) / 16) as u16;
 
-		let mut report = vec![0u8; INPUT_REPORT_SIZE];
+		let report = &mut out[..INPUT_REPORT_SIZE];
+		report.fill(0);
 		report[0] = INPUT_REPORT;
 		// Full report (HID data present).
 		report[1] = 0x80;
@@ -216,14 +217,14 @@ impl Profile for DualShock4 {
 		report[p + 8] = state.right_trigger;
 		report[p + 9..p + 11].copy_from_slice(&timestamp.to_le_bytes());
 		report[p + 11] = ((u32::from(state.battery_percent.min(100)) * 255 + 50) / 100) as u8;
-		write_motion(&mut report, p + 12, state, GYRO_SCALE, ACCEL_SCALE);
+		write_motion(report, p + 12, state, GYRO_SCALE, ACCEL_SCALE);
 		report[p + 29] = battery_status(state);
 		// One touch report: a timestamp byte and two points.
 		report[p + 32] = 1;
 		report[p + 34..p + 38].copy_from_slice(&touch_point(&state.touch[0], TOUCHPAD_HEIGHT));
 		report[p + 38..p + 42].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
-		crc::sign(crc::INPUT_SEED, &mut report);
-		report
+		crc::sign(crc::INPUT_SEED, report);
+		INPUT_REPORT_SIZE
 	}
 
 	fn feature_report(&mut self, number: u8) -> Option<Vec<u8>> {

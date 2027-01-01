@@ -21,11 +21,15 @@ mod fdinfo;
 mod nvml;
 mod sysfs;
 
+use std::borrow::Cow;
+use std::io::Read as _;
+use std::mem::MaybeUninit;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use moonshine_management::dto::{GpuDevice, GpuEngineStats, GpuProcessStats, GpuStats};
+use rustix::fs::{FileType, RawDir};
 
 /// The processes whose GPU time is reported together.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,14 +173,14 @@ impl GpuSampler {
 		let now = Instant::now();
 		let elapsed = self.last.map(|last| now.saturating_duration_since(last));
 		self.last = Some(now);
-		let driver = self.device.driver.clone().unwrap_or_else(|| "unknown".into());
+		let driver = intern_driver(self.device.driver.as_deref().unwrap_or("unknown"));
 		match &mut self.backend {
 			Backend::Sysfs(sensors) => {
 				let readings = sensors.read(now);
 				let processes = self.clients.sample(groups, elapsed);
 				GpuStats {
 					driver,
-					source: "sysfs".into(),
+					source: Cow::Borrowed("sysfs"),
 					busy_percent: readings.busy_percent,
 					encoder_busy_percent: readings.encoder_busy_percent,
 					core_clock_mhz: readings.core_clock_mhz,
@@ -199,6 +203,53 @@ impl GpuSampler {
 	}
 }
 
+pub(super) fn intern_driver(driver: &str) -> Cow<'static, str> {
+	match driver {
+		"amdgpu" => Cow::Borrowed("amdgpu"),
+		"i915" => Cow::Borrowed("i915"),
+		"xe" => Cow::Borrowed("xe"),
+		"nvidia" => Cow::Borrowed("nvidia"),
+		"nouveau" => Cow::Borrowed("nouveau"),
+		"unknown" => Cow::Borrowed("unknown"),
+		other => Cow::Owned(other.to_string()),
+	}
+}
+
+pub(super) fn intern_engine(engine: &str) -> Cow<'static, str> {
+	match engine {
+		"gfx" => Cow::Borrowed("gfx"),
+		"compute" => Cow::Borrowed("compute"),
+		"compute_0" => Cow::Borrowed("compute_0"),
+		"compute_1" => Cow::Borrowed("compute_1"),
+		"compute_2" => Cow::Borrowed("compute_2"),
+		"compute_3" => Cow::Borrowed("compute_3"),
+		"dma" => Cow::Borrowed("dma"),
+		"dma_0" => Cow::Borrowed("dma_0"),
+		"sdma" => Cow::Borrowed("sdma"),
+		"sdma0" => Cow::Borrowed("sdma0"),
+		"sdma1" => Cow::Borrowed("sdma1"),
+		"dec" => Cow::Borrowed("dec"),
+		"dec_1" => Cow::Borrowed("dec_1"),
+		"enc" => Cow::Borrowed("enc"),
+		"enc_1" => Cow::Borrowed("enc_1"),
+		"enc_2" => Cow::Borrowed("enc_2"),
+		"jpeg" => Cow::Borrowed("jpeg"),
+		"jpeg_0" => Cow::Borrowed("jpeg_0"),
+		"vpe" => Cow::Borrowed("vpe"),
+		"render" => Cow::Borrowed("render"),
+		"copy" => Cow::Borrowed("copy"),
+		"video" => Cow::Borrowed("video"),
+		"video-enhance" => Cow::Borrowed("video-enhance"),
+		"rcs" => Cow::Borrowed("rcs"),
+		"bcs" => Cow::Borrowed("bcs"),
+		"vcs" => Cow::Borrowed("vcs"),
+		"vecs" => Cow::Borrowed("vecs"),
+		"ccs" => Cow::Borrowed("ccs"),
+		"sm" => Cow::Borrowed("sm"),
+		other => Cow::Owned(other.to_string()),
+	}
+}
+
 /// Engine class of a driver's engine name: amdgpu (`gfx`, `compute`, `dma`,
 /// `dec`, `enc`, `enc_1`, `jpeg`, `vpe`), i915 (`render`, `copy`, `video`,
 /// `video-enhance`, `compute`), xe (`rcs`, `bcs`, `vcs`, `vecs`, `ccs`) and
@@ -216,22 +267,26 @@ pub(crate) fn engine_class(engine: &str) -> &'static str {
 }
 
 /// Busy shares per engine, busiest first, dropping idle engines.
-fn engines(mut shares: Vec<(String, f64)>) -> Vec<GpuEngineStats> {
+fn engines(mut shares: Vec<(Cow<'static, str>, f64)>) -> Vec<GpuEngineStats> {
 	shares.retain(|(_, busy)| *busy >= 0.05);
 	shares.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 	shares
 		.into_iter()
 		.map(|(engine, busy_percent)| GpuEngineStats {
-			class: engine_class(&engine).into(),
+			class: Cow::Borrowed(engine_class(&engine)),
 			engine,
 			busy_percent: (busy_percent * 10.0).round() / 10.0,
 		})
 		.collect()
 }
 
-fn process_stats(group: &ProcessGroup, shares: Vec<(String, f64)>, vram_bytes: Option<u64>) -> GpuProcessStats {
+fn process_stats(
+	group: &ProcessGroup,
+	shares: Vec<(Cow<'static, str>, f64)>,
+	vram_bytes: Option<u64>,
+) -> GpuProcessStats {
 	GpuProcessStats {
-		role: group.role.into(),
+		role: Cow::Borrowed(group.role),
 		label: group.label.clone(),
 		engines: engines(shares),
 		vram_bytes,
@@ -242,18 +297,48 @@ fn process_stats(group: &ProcessGroup, shares: Vec<(String, f64)>, vram_bytes: O
 /// descendants.
 pub(crate) fn cgroup_pids(path: &str) -> Vec<u32> {
 	let mut pids = Vec::new();
-	let mut pending = vec![Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'))];
+	let mut root = String::with_capacity(128);
+	root.push_str("/sys/fs/cgroup/");
+	root.push_str(path.trim_start_matches('/'));
+	let mut pending = vec![root];
+	let mut path_buf = String::with_capacity(160);
+	let mut text_buf = String::with_capacity(256);
+	let mut dir_buf = [MaybeUninit::uninit(); 4096];
 	while let Some(directory) = pending.pop() {
-		if let Ok(procs) = std::fs::read_to_string(directory.join("cgroup.procs")) {
-			pids.extend(procs.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+		path_buf.clear();
+		path_buf.push_str(&directory);
+		if !path_buf.ends_with('/') {
+			path_buf.push('/');
 		}
-		if let Ok(entries) = std::fs::read_dir(&directory) {
-			pending.extend(
-				entries
-					.filter_map(Result::ok)
-					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-					.map(|entry| entry.path()),
-			);
+		let base_len = path_buf.len();
+		path_buf.push_str("cgroup.procs");
+		if let Ok(mut file) = std::fs::File::open(&path_buf) {
+			text_buf.clear();
+			if file.read_to_string(&mut text_buf).is_ok() {
+				pids.extend(text_buf.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+			}
+		}
+		if let Ok(dir_file) = std::fs::File::open(&directory) {
+			let mut dir = RawDir::new(&dir_file, &mut dir_buf);
+			while let Some(Ok(entry)) = dir.next() {
+				let name = entry.file_name();
+				let bytes = name.to_bytes();
+				if bytes.is_empty() || bytes[0] == b'.' {
+					continue;
+				}
+				let file_type = entry.file_type();
+				if file_type != FileType::Directory && file_type != FileType::Unknown {
+					continue;
+				}
+				let Ok(sub) = name.to_str() else {
+					continue;
+				};
+				path_buf.truncate(base_len);
+				path_buf.push_str(sub);
+				if file_type == FileType::Directory || std::fs::metadata(&path_buf).is_ok_and(|meta| meta.is_dir()) {
+					pending.push(path_buf.clone());
+				}
+			}
 		}
 	}
 	pids
@@ -273,21 +358,46 @@ pub(crate) fn process_cgroup(pid: &str) -> Option<String> {
 pub(crate) fn own_processes() -> Vec<u32> {
 	// With `Delegate=yes` and `DelegateSubgroup=main`, Pyroshine runs in the service's `main`
 	// subgroup, and the applications' sandboxes get cgroups below it.
-	let service = process_cgroup("self").map(|cgroup| match cgroup.strip_suffix("/main") {
-		Some(parent) if parent.ends_with(".service") => parent.to_string(),
-		_ => cgroup,
-	});
-	if let Some(cgroup) = service.filter(|cgroup| cgroup.ends_with(".service")) {
-		let pids = cgroup_pids(&cgroup);
-		if !pids.is_empty() {
-			return pids;
+	let mut text_buf = String::with_capacity(128);
+	if let Ok(mut file) = std::fs::File::open("/proc/self/cgroup")
+		&& file.read_to_string(&mut text_buf).is_ok()
+		&& let Some(cgroup) = text_buf.lines().find_map(|line| line.strip_prefix("0::"))
+	{
+		let service = match cgroup.strip_suffix("/main") {
+			Some(parent) if parent.ends_with(".service") => parent,
+			_ => cgroup,
+		};
+		if service.ends_with(".service") {
+			let pids = cgroup_pids(service);
+			if !pids.is_empty() {
+				return pids;
+			}
 		}
 	}
 	let mut pids = vec![std::process::id()];
-	if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
-		for task in tasks.filter_map(Result::ok) {
-			if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
-				pids.extend(children.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()));
+	if let Ok(task_dir) = std::fs::File::open("/proc/self/task") {
+		let mut path_buf = String::with_capacity(64);
+		path_buf.push_str("/proc/self/task/");
+		let base_len = path_buf.len();
+		let mut dir_buf = [MaybeUninit::uninit(); 4096];
+		let mut dir = RawDir::new(&task_dir, &mut dir_buf);
+		while let Some(Ok(entry)) = dir.next() {
+			let name = entry.file_name();
+			let bytes = name.to_bytes();
+			if bytes.is_empty() || bytes[0] == b'.' {
+				continue;
+			}
+			let Ok(tid) = name.to_str() else {
+				continue;
+			};
+			path_buf.truncate(base_len);
+			path_buf.push_str(tid);
+			path_buf.push_str("/children");
+			if let Ok(mut file) = std::fs::File::open(&path_buf) {
+				text_buf.clear();
+				if file.read_to_string(&mut text_buf).is_ok() {
+					pids.extend(text_buf.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()));
+				}
 			}
 		}
 	}
@@ -333,7 +443,7 @@ mod tests {
 		]);
 		let names: Vec<_> = stats
 			.iter()
-			.map(|stats| (stats.engine.as_str(), stats.busy_percent))
+			.map(|stats| (stats.engine.as_ref(), stats.busy_percent))
 			.collect();
 		assert_eq!(names, [("enc", 63.3), ("compute", 42.0), ("gfx", 42.0)]);
 	}

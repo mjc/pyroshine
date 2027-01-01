@@ -1,0 +1,269 @@
+diff --git a/Granite/vulkan/device.cpp b/Granite/vulkan/device.cpp
+index ee4298c..41fb91b 100644
+--- a/Granite/vulkan/device.cpp
++++ b/Granite/vulkan/device.cpp
+@@ -4363,6 +4363,15 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
+ 		VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info =
+ 				{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT };
+ 
++		ExternalImageFormatKey cache_key = {};
++		cache_key.format = info.format;
++		cache_key.type = info.imageType;
++		cache_key.tiling = info.tiling;
++		cache_key.usage = info.usage;
++		cache_key.flags = info.flags;
++		cache_key.handle_type = external_format_info.handleType;
++		bool cacheable = true;
++
+ 		VkImageFormatListCreateInfo format_list = {};
+ 		if (const auto *list_info = find_pnext<VkImageFormatListCreateInfo>(
+ 				info.pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO))
+@@ -4370,6 +4379,17 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
+ 			format_list = *list_info;
+ 			format_list.pNext = nullptr;
+ 			external_format_info.pNext = &format_list;
++			if (list_info->viewFormatCount <= 2 &&
++			    (list_info->viewFormatCount == 0 || list_info->pViewFormats != nullptr))
++			{
++				cache_key.view_format_count = list_info->viewFormatCount;
++				for (uint32_t i = 0; i < list_info->viewFormatCount; i++)
++					cache_key.view_formats[i] = list_info->pViewFormats[i];
++			}
++			else
++			{
++				cacheable = false;
++			}
+ 		}
+ 
+ 		if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+@@ -4398,22 +4418,82 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
+ 			modifier_info.sharingMode = info.sharingMode;
+ 			modifier_info.queueFamilyIndexCount = info.queueFamilyIndexCount;
+ 			modifier_info.pQueueFamilyIndices = info.pQueueFamilyIndices;
++
++			cache_key.has_drm_modifier = true;
++			cache_key.drm_modifier = modifier_info.drmFormatModifier;
++			cache_key.sharing_mode = modifier_info.sharingMode;
++			if (modifier_info.sharingMode == VK_SHARING_MODE_CONCURRENT)
++			{
++				if (modifier_info.queueFamilyIndexCount <= QUEUE_INDEX_COUNT &&
++				    (modifier_info.queueFamilyIndexCount == 0 || modifier_info.pQueueFamilyIndices != nullptr))
++				{
++					cache_key.queue_family_count = modifier_info.queueFamilyIndexCount;
++					for (uint32_t i = 0; i < modifier_info.queueFamilyIndexCount; i++)
++						cache_key.queue_families[i] = modifier_info.pQueueFamilyIndices[i];
++				}
++				else
++				{
++					cacheable = false;
++				}
++			}
++		}
++
++		VkExternalMemoryFeatureFlags external_features = 0;
++		bool supported = false;
++		bool cache_hit = false;
++
++		if (cacheable)
++		{
++			std::lock_guard<std::mutex> holder{format_properties_cache_lock};
++			for (const auto &entry : external_image_format_cache)
++			{
++				if (entry.key == cache_key)
++				{
++					supported = entry.supported;
++					external_features = entry.features;
++					cache_hit = true;
++					break;
++				}
++			}
+ 		}
+ 
+-		props2.pNext = &external_props;
+-		if (!get_image_format_properties(info.format, info.imageType, info.tiling,
+-		                                 info.usage, info.flags,
+-		                                 &external_format_info, &props2))
++		if (!cache_hit)
++		{
++			props2.pNext = &external_props;
++			supported = get_image_format_properties(info.format, info.imageType, info.tiling,
++			                                        info.usage, info.flags,
++			                                        &external_format_info, &props2);
++			external_features = supported ? external_props.externalMemoryProperties.externalMemoryFeatures : 0;
++
++			if (cacheable)
++			{
++				std::lock_guard<std::mutex> holder{format_properties_cache_lock};
++				if (external_image_format_cache.size() < 256)
++				{
++					bool exists = false;
++					for (const auto &entry : external_image_format_cache)
++					{
++						if (entry.key == cache_key)
++						{
++							exists = true;
++							break;
++						}
++					}
++					if (!exists)
++						external_image_format_cache.push_back({ cache_key, external_features, supported });
++				}
++			}
++		}
++
++		if (!supported)
+ 		{
+ 			LOGE("Image format is not supported for external memory type #%x.\n",
+ 			     external_format_info.handleType);
+ 			return ImageHandle(nullptr);
+ 		}
+ 
+-		bool supports_import = (external_props.externalMemoryProperties.externalMemoryFeatures &
+-		                        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
+-		bool supports_export = (external_props.externalMemoryProperties.externalMemoryFeatures &
+-		                        VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
++		bool supports_import = (external_features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
++		bool supports_export = (external_features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
+ 
+ 		if (!supports_import && create_info.external)
+ 		{
+@@ -5431,11 +5511,56 @@ static VkFormatFeatureFlags2 promote_storage_usage(const DeviceFeatures &feature
+ 	return supported;
+ }
+ 
++bool Device::ExternalImageFormatKey::operator==(const ExternalImageFormatKey &other) const
++{
++	if (format != other.format ||
++	    type != other.type ||
++	    tiling != other.tiling ||
++	    usage != other.usage ||
++	    flags != other.flags ||
++	    handle_type != other.handle_type ||
++	    sharing_mode != other.sharing_mode ||
++	    queue_family_count != other.queue_family_count ||
++	    view_format_count != other.view_format_count ||
++	    has_drm_modifier != other.has_drm_modifier ||
++	    (has_drm_modifier && drm_modifier != other.drm_modifier))
++	{
++		return false;
++	}
++
++	for (uint32_t i = 0; i < queue_family_count; i++)
++		if (queue_families[i] != other.queue_families[i])
++			return false;
++
++	for (uint32_t i = 0; i < view_format_count; i++)
++		if (view_formats[i] != other.view_formats[i])
++			return false;
++
++	return true;
++}
++
+ void Device::get_format_properties(VkFormat format, VkFormatProperties3 *properties3) const
+ {
+-	VkFormatProperties2 properties2 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
+ 	VK_ASSERT(properties3->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+ 
++	const bool cacheable = properties3->pNext == nullptr;
++	if (cacheable)
++	{
++		std::lock_guard<std::mutex> holder{format_properties_cache_lock};
++		for (const auto &entry : format_properties_cache)
++		{
++			if (entry.format == format)
++			{
++				properties3->optimalTilingFeatures = entry.optimal_tiling_features;
++				properties3->linearTilingFeatures = entry.linear_tiling_features;
++				properties3->bufferFeatures = entry.buffer_features;
++				return;
++			}
++		}
++	}
++
++	VkFormatProperties2 properties2 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
++
+ 	if (ext.supports_format_feature_flags2)
+ 	{
+ 		properties2.pNext = properties3;
+@@ -5457,6 +5582,32 @@ void Device::get_format_properties(VkFormat format, VkFormatProperties3 *propert
+ 		properties3->linearTilingFeatures =
+ 				promote_storage_usage(ext, format, properties3->linearTilingFeatures);
+ 	}
++
++	if (cacheable)
++	{
++		std::lock_guard<std::mutex> holder{format_properties_cache_lock};
++		if (format_properties_cache.size() < 256)
++		{
++			bool exists = false;
++			for (const auto &entry : format_properties_cache)
++			{
++				if (entry.format == format)
++				{
++					exists = true;
++					break;
++				}
++			}
++			if (!exists)
++			{
++				format_properties_cache.push_back({
++					format,
++					properties3->optimalTilingFeatures,
++					properties3->linearTilingFeatures,
++					properties3->bufferFeatures,
++				});
++			}
++		}
++	}
+ }
+ 
+ bool Device::get_image_format_properties(VkFormat format, VkImageType type, VkImageTiling tiling,
+diff --git a/Granite/vulkan/device.hpp b/Granite/vulkan/device.hpp
+index 3b856be..fff5263 100644
+--- a/Granite/vulkan/device.hpp
++++ b/Granite/vulkan/device.hpp
+@@ -957,6 +957,44 @@ private:
+ 	bool allocate_image_memory(DeviceAllocation *allocation, const ImageCreateInfo &info,
+ 	                           VkImage image, VkImageTiling tiling, VkImageUsageFlags usage);
+ 
++	struct FormatPropertiesCacheEntry
++	{
++		VkFormat format;
++		VkFormatFeatureFlags2 optimal_tiling_features;
++		VkFormatFeatureFlags2 linear_tiling_features;
++		VkFormatFeatureFlags2 buffer_features;
++	};
++
++	struct ExternalImageFormatKey
++	{
++		VkFormat format;
++		VkImageType type;
++		VkImageTiling tiling;
++		VkImageUsageFlags usage;
++		VkImageCreateFlags flags;
++		VkExternalMemoryHandleTypeFlagBits handle_type;
++		VkSharingMode sharing_mode;
++		uint32_t queue_family_count;
++		uint32_t queue_families[QUEUE_INDEX_COUNT];
++		uint32_t view_format_count;
++		VkFormat view_formats[2];
++		uint64_t drm_modifier;
++		bool has_drm_modifier;
++
++		bool operator==(const ExternalImageFormatKey &other) const;
++	};
++
++	struct ExternalImageFormatCacheEntry
++	{
++		ExternalImageFormatKey key;
++		VkExternalMemoryFeatureFlags features;
++		bool supported;
++	};
++
++	mutable std::mutex format_properties_cache_lock;
++	mutable std::vector<FormatPropertiesCacheEntry> format_properties_cache;
++	mutable std::vector<ExternalImageFormatCacheEntry> external_image_format_cache;
++
+ 	void promote_read_write_caches_to_read_only();
+ };
+ 

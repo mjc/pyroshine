@@ -141,6 +141,27 @@ pub(super) fn destroy() -> Vec<u8> {
 	event(DESTROY)
 }
 
+/// `UHID_INPUT2` header size (`type: u32` + `size: u16`, native endian).
+pub(super) const INPUT2_HEADER_SIZE: usize = 6;
+
+/// Write the `UHID_INPUT2` header into `buf[..INPUT2_HEADER_SIZE]`.
+pub(super) fn write_input2_header(buf: &mut [u8], report_len: usize) {
+	buf[0..4].copy_from_slice(&INPUT2.to_ne_bytes());
+	buf[4..6].copy_from_slice(&(report_len as u16).to_ne_bytes());
+}
+
+/// Write a `UHID_INPUT2` event without allocating for normal HID reports (`<= 128` bytes).
+pub(super) fn write_input2(fd: &OwnedFd, report: &[u8]) -> std::io::Result<()> {
+	let report = &report[..report.len().min(DATA_MAX)];
+	if report.len() <= 128 {
+		let mut buf = [0u8; INPUT2_HEADER_SIZE + 128];
+		write_input2_header(&mut buf, report.len());
+		buf[INPUT2_HEADER_SIZE..INPUT2_HEADER_SIZE + report.len()].copy_from_slice(report);
+		return write(fd, &buf[..INPUT2_HEADER_SIZE + report.len()]);
+	}
+	write(fd, &input2(report))
+}
+
 /// `UHID_INPUT2` with an input report. The event holds only the report's bytes: the kernel
 /// zero-fills the rest of a short event, so the hot path does not build the whole 4 KiB event.
 pub(super) fn input2(report: &[u8]) -> Vec<u8> {

@@ -191,7 +191,7 @@ impl Device {
 		let samples = self.samples();
 		let running = self.running();
 		GpuStats {
-			driver: String::new(),
+			driver: std::borrow::Cow::Borrowed(""),
 			source: "nvml".into(),
 			busy_percent: busy.map(f64::from),
 			encoder_busy_percent: encoder.map(f64::from),
@@ -295,7 +295,7 @@ fn group_stats(
 				let shares = ["sm", "enc", "dec"]
 					.into_iter()
 					.zip(shares)
-					.map(|(engine, share)| (engine.to_string(), share))
+					.map(|(engine, share)| (std::borrow::Cow::Borrowed(engine), share))
 					.collect();
 				process_stats(group, shares, memory)
 			})
@@ -356,7 +356,7 @@ mod tests {
 		let engines: Vec<_> = stats[0]
 			.engines
 			.iter()
-			.map(|e| (e.engine.as_str(), e.busy_percent))
+			.map(|e| (e.engine.as_ref(), e.busy_percent))
 			.collect();
 		assert_eq!(engines, [("sm", 75.0)]);
 		assert_eq!(stats[0].vram_bytes, Some(4 << 30), "unavailable memory is not counted");

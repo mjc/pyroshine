@@ -243,12 +243,20 @@ fn u64_at(buffer: &[u8], offset: usize) -> u64 {
 /// Send a reply: a `fuse_out_header` (with `error` as a negative errno, or a notification code
 /// when `unique` is 0) and the body.
 fn reply(cuse: &OwnedFd, unique: u64, error: i32, body: &[u8]) -> io::Result<()> {
-	let mut message = Vec::with_capacity(OUT_HEADER + body.len());
-	message.extend_from_slice(&((OUT_HEADER + body.len()) as u32).to_ne_bytes());
-	message.extend_from_slice(&error.to_ne_bytes());
-	message.extend_from_slice(&unique.to_ne_bytes());
-	message.extend_from_slice(body);
-	match rustix::io::write(cuse, &message) {
+	let total = OUT_HEADER + body.len();
+	let mut stack = [0u8; 512];
+	let mut heap = Vec::new();
+	let message = if total <= stack.len() {
+		&mut stack[..total]
+	} else {
+		heap.resize(total, 0);
+		&mut heap[..total]
+	};
+	message[0..4].copy_from_slice(&(total as u32).to_ne_bytes());
+	message[4..8].copy_from_slice(&error.to_ne_bytes());
+	message[8..16].copy_from_slice(&unique.to_ne_bytes());
+	message[OUT_HEADER..total].copy_from_slice(body);
+	match rustix::io::write(cuse, message) {
 		Ok(_) => Ok(()),
 		// The request was interrupted, and the kernel no longer waits for it.
 		Err(rustix::io::Errno::NOENT) => Ok(()),
@@ -402,10 +410,9 @@ impl Server {
 			self.seat_devices.insert(fh, SeatDevice::default());
 		}
 		tracing::debug!(pid, fh, "uinput proxy: open.");
-		let mut body = Vec::new();
-		body.extend_from_slice(&fh.to_ne_bytes());
-		body.extend_from_slice(&(FOPEN_DIRECT_IO | FOPEN_NONSEEKABLE).to_ne_bytes());
-		body.extend_from_slice(&0u32.to_ne_bytes());
+		let mut body = [0u8; 16];
+		body[0..8].copy_from_slice(&fh.to_ne_bytes());
+		body[8..12].copy_from_slice(&(FOPEN_DIRECT_IO | FOPEN_NONSEEKABLE).to_ne_bytes());
 		reply(&self.cuse, unique, 0, &body)
 	}
 
@@ -413,8 +420,15 @@ impl Server {
 		let Some(file) = self.file(fh) else {
 			return reply(&self.cuse, unique, -libc::EBADF, &[]);
 		};
-		let mut data = vec![0u8; size];
-		match rustix::io::read(file, &mut data) {
+		let mut stack = [0u8; 512];
+		let mut heap = Vec::new();
+		let data = if size <= stack.len() {
+			&mut stack[..size]
+		} else {
+			heap.resize(size, 0);
+			&mut heap[..size]
+		};
+		match rustix::io::read(file, &mut *data) {
 			Ok(n) => reply(&self.cuse, unique, 0, &data[..n]),
 			Err(rustix::io::Errno::AGAIN) if file_flags & libc::O_NONBLOCK as u32 == 0 => {
 				// The caller blocks: answer when the real file has data.
@@ -434,8 +448,8 @@ impl Server {
 				if let (Some(tx), Some(device)) = (&self.seat_input, self.seat_devices.get_mut(&fh)) {
 					device.write(&data[..n], tx);
 				}
-				let mut body = (n as u32).to_ne_bytes().to_vec();
-				body.extend_from_slice(&0u32.to_ne_bytes());
+				let mut body = [0u8; 8];
+				body[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
 				reply(&self.cuse, unique, 0, &body)
 			},
 			Err(e) => reply(&self.cuse, unique, -e.raw_os_error(), &[]),
