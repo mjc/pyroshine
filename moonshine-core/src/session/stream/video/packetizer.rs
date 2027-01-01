@@ -538,6 +538,11 @@ impl<'a> ShardPayloadWriter<'a> {
 
 	#[inline(always)]
 	fn init_current_shard(&mut self) {
+		self.init_current_shard_inner(false);
+	}
+
+	#[inline(always)]
+	fn init_current_shard_inner(&mut self, record_start: bool) {
 		let shard_start = self.shard_start;
 		let pos = shard_start + PAYLOAD_OFFSET;
 		let end = pos + self.payload_size;
@@ -555,18 +560,30 @@ impl<'a> ShardPayloadWriter<'a> {
 		let w1 = self.header_words[1];
 		let w2 = self.header_words[2] | u64::from(sequence << 8);
 		let fec_info = self.block_fec_base | ((self.block_shard_index as u32) << 12);
-		let w3 = self.header_words[3] | u64::from(flags) | (u64::from(fec_info) << 32);
-		let dst = &mut self.storage[shard_start..pos];
-		dst[0..8].copy_from_slice(&w0.to_le_bytes());
-		dst[8..16].copy_from_slice(&w1.to_le_bytes());
-		dst[16..24].copy_from_slice(&w2.to_le_bytes());
-		dst[24..32].copy_from_slice(&w3.to_le_bytes());
+		// Byte `NV_PACKET_OFFSET + 9` (byte 25 of the 32-byte header) holds bit 0x80
+		// (`1 << 15` in `w3`) when this shard begins on a PyroWave record boundary.
+		let record_bit = u64::from(record_start) << 15;
+		let w3 = self.header_words[3] | u64::from(flags) | record_bit | (u64::from(fec_info) << 32);
+		// SAFETY: `shard_start + PAYLOAD_OFFSET == pos <= end <= self.storage.len()`
+		// was asserted above and `PAYLOAD_OFFSET == 32`.
+		unsafe {
+			let dst = self.storage.as_mut_ptr().add(shard_start).cast::<u64>();
+			dst.write_unaligned(w0.to_le());
+			dst.add(1).write_unaligned(w1.to_le());
+			dst.add(2).write_unaligned(w2.to_le());
+			dst.add(3).write_unaligned(w3.to_le());
+		}
 		self.pos = pos;
 		self.end = end;
 	}
 
 	#[inline(always)]
 	fn advance_and_init_shard(&mut self) {
+		self.advance_and_init_shard_inner(false);
+	}
+
+	#[inline(always)]
+	fn advance_and_init_shard_inner(&mut self, record_start: bool) {
 		self.block_shard_index += 1;
 		self.current_sequence = self.current_sequence.wrapping_add(1);
 		self.shard_start += self.stride;
@@ -582,7 +599,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			let encoded = u64::from(self.fec_layout.encode(self.block_index, self.last_block_index));
 			self.header_words[3] = (self.header_words[3] & !(0xffu64 << 24)) | (encoded << 24);
 		}
-		self.init_current_shard();
+		self.init_current_shard_inner(record_start);
 	}
 
 	#[inline(always)]
@@ -693,69 +710,158 @@ impl<'a> ShardPayloadWriter<'a> {
 		}
 	}
 
+	/// Inline 4x-unrolled AVX-512 payload copy for shard-sized chunks (`>= 256 B`).
+	/// Halves load/store instruction count vs AVX2 on AVX-512 CPUs (e.g. Zen 4)
+	/// and prefetches cold GPU-DMA'd `CachedHost` source lines ahead of the copy.
+	///
+	/// # Safety
+	/// `src..src+len` and `dst..dst+len` must be valid, non-overlapping, and `len >= 256`.
+	#[cfg(target_arch = "x86_64")]
+	#[target_feature(enable = "avx512f")]
+	unsafe fn copy_payload_avx512(src: *const u8, dst: *mut u8, len: usize) {
+		use std::arch::x86_64::*;
+
+		// SAFETY: caller guarantees valid non-overlapping ranges and `len >= 256`.
+		unsafe {
+			let mut o = 0usize;
+			while o + 256 <= len {
+				_mm_prefetch::<_MM_HINT_T0>(src.add(o + 512).cast());
+				_mm_prefetch::<_MM_HINT_T0>(src.add(o + 576).cast());
+				_mm_prefetch::<_MM_HINT_T0>(src.add(o + 640).cast());
+				_mm_prefetch::<_MM_HINT_T0>(src.add(o + 704).cast());
+				let a = _mm512_loadu_si512(src.add(o).cast::<__m512i>());
+				let b = _mm512_loadu_si512(src.add(o + 64).cast::<__m512i>());
+				let c = _mm512_loadu_si512(src.add(o + 128).cast::<__m512i>());
+				let d = _mm512_loadu_si512(src.add(o + 192).cast::<__m512i>());
+				_mm512_storeu_si512(dst.add(o).cast::<__m512i>(), a);
+				_mm512_storeu_si512(dst.add(o + 64).cast::<__m512i>(), b);
+				_mm512_storeu_si512(dst.add(o + 128).cast::<__m512i>(), c);
+				_mm512_storeu_si512(dst.add(o + 192).cast::<__m512i>(), d);
+				o += 256;
+			}
+			while o + 64 <= len {
+				let a = _mm512_loadu_si512(src.add(o).cast::<__m512i>());
+				_mm512_storeu_si512(dst.add(o).cast::<__m512i>(), a);
+				o += 64;
+			}
+			if o < len {
+				let tail = len - 64;
+				let a = _mm512_loadu_si512(src.add(tail).cast::<__m512i>());
+				_mm512_storeu_si512(dst.add(tail).cast::<__m512i>(), a);
+			}
+		}
+	}
+
 	/// Multi-shard / shard-boundary path kept out-of-line (at full `-O3`, not
 	/// `#[cold]`) so `write_slice` stays tiny and inlines into the block loop.
 	#[inline(never)]
-	fn write_slice_spanning(&mut self, mut src: &[u8]) {
+	fn write_slice_spanning(&mut self, src: &[u8]) {
+		self.write_contiguous_record_payload(src, None);
+	}
+
+	/// Stream a contiguous PyroWave bitstream slice into shards in one pass,
+	/// optionally applying the GPU-written record-start bitmask directly into
+	/// each shard header to avoid a second pass over the pooled buffer.
+	#[inline(never)]
+	fn write_contiguous_record_payload(&mut self, mut src: &[u8], record_start_bits: Option<&[u32]>) {
+		if src.is_empty() {
+			return;
+		}
 		#[cfg(target_arch = "x86_64")]
-		let use_avx2 = is_x86_feature_detected!("avx2");
+		let use_avx512 = is_x86_feature_detected!("avx512f");
+		#[cfg(target_arch = "x86_64")]
+		let use_avx2 = !use_avx512 && is_x86_feature_detected!("avx2");
 		let avail = self.end - self.pos;
+		let mut bs_byte = 0usize;
 		if avail > 0 {
-			// SAFETY: `self.pos + avail == self.end <= self.storage.len()` and
-			// `src.len() > avail`, disjoint from `self.storage`.
+			let first_len = src.len().min(avail);
+			// SAFETY: `self.pos + first_len <= self.end <= self.storage.len()`,
+			// disjoint from `self.storage`.
 			unsafe {
 				#[cfg(target_arch = "x86_64")]
-				if use_avx2 && avail >= 128 {
-					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+				if use_avx512 && first_len >= 256 {
+					Self::copy_payload_avx512(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), first_len);
+				} else if (use_avx512 || use_avx2) && first_len >= 128 {
+					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), first_len);
 				} else {
-					Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+					Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), first_len);
 				}
 				#[cfg(not(target_arch = "x86_64"))]
-				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+				Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), first_len);
 			}
-			self.pos = self.end;
-			src = &src[avail..];
+			self.pos += first_len;
+			src = &src[first_len..];
+			bs_byte = first_len;
+			if src.is_empty() {
+				return;
+			}
 		}
+		let record_bit_at = |offset: usize| -> bool {
+			record_start_bits.is_some_and(|bits| {
+				if (offset & 3) == 0 {
+					let w = offset >> 2;
+					(bits[w >> 5] >> (w & 31)) & 1 != 0
+				} else {
+					false
+				}
+			})
+		};
 		let payload_size = self.payload_size;
 		#[cfg(target_arch = "x86_64")]
-		if use_avx2 && payload_size >= 128 {
+		if use_avx512 && payload_size >= 256 {
 			while src.len() >= payload_size {
-				self.advance_and_init_shard();
+				self.advance_and_init_shard_inner(record_bit_at(bs_byte));
+				// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()` and `payload_size >= 256`.
+				unsafe {
+					Self::copy_payload_avx512(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
+				}
+				self.pos = self.end;
+				src = &src[payload_size..];
+				bs_byte += payload_size;
+			}
+		} else if (use_avx512 || use_avx2) && payload_size >= 128 {
+			while src.len() >= payload_size {
+				self.advance_and_init_shard_inner(record_bit_at(bs_byte));
 				// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()` and `payload_size >= 128`.
 				unsafe {
 					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
 				}
 				self.pos = self.end;
 				src = &src[payload_size..];
+				bs_byte += payload_size;
 			}
 		} else {
 			while src.len() >= payload_size {
-				self.advance_and_init_shard();
+				self.advance_and_init_shard_inner(record_bit_at(bs_byte));
 				// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()`.
 				unsafe {
 					std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
 				}
 				self.pos = self.end;
 				src = &src[payload_size..];
+				bs_byte += payload_size;
 			}
 		}
 		#[cfg(not(target_arch = "x86_64"))]
 		while src.len() >= payload_size {
-			self.advance_and_init_shard();
+			self.advance_and_init_shard_inner(record_bit_at(bs_byte));
 			// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()`.
 			unsafe {
 				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
 			}
 			self.pos = self.end;
 			src = &src[payload_size..];
+			bs_byte += payload_size;
 		}
 		if !src.is_empty() {
-			self.advance_and_init_shard();
+			self.advance_and_init_shard_inner(record_bit_at(bs_byte));
 			let len = src.len();
 			// SAFETY: `len < payload_size`, so `self.pos + len < self.end <= self.storage.len()`.
 			unsafe {
 				#[cfg(target_arch = "x86_64")]
-				if use_avx2 && len >= 128 {
+				if use_avx512 && len >= 256 {
+					Self::copy_payload_avx512(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+				} else if (use_avx512 || use_avx2) && len >= 128 {
 					Self::copy_payload_avx2(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
 				} else {
 					Self::copy_block(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
@@ -900,7 +1006,6 @@ pub(crate) fn prepare_pyrowave_mapped(
 	let first_sequence = *sequence_number;
 	let mut critical_end = 8usize;
 	let mut detail_seen = false;
-	let mut deferred_record_starts: Option<(usize, &[u32])> = None;
 	{
 		let mut writer = ShardPayloadWriter::new(
 			&mut shard_buf,
@@ -1082,8 +1187,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 					return Err(());
 				}
 				critical_end = 8 + coarse_bytes;
-				writer.write_slice(contiguous);
-				deferred_record_starts = Some((contiguous.len(), start_bits));
+				writer.write_contiguous_record_payload(contiguous, Some(start_bits));
 			} else {
 				let mut frame_offset = 8usize;
 				for_each_active_prefetched(meta, bitstream, |pkt| {
@@ -1133,29 +1237,6 @@ pub(crate) fn prepare_pyrowave_mapped(
 			})?;
 		}
 		writer.finish();
-	}
-
-	if let Some((payload_len, start_bits)) = deferred_record_starts {
-		// Mark shards whose exact start offset aligns with a PyroWave block
-		// record boundary using the GPU-written bitmask (1 bit per u32 word).
-		let mut block_start = 0usize;
-		let mut shard_idx = 1usize;
-		for (block_idx, block) in blocks.iter().enumerate() {
-			shard_buf.select_block(block_start, block.shard_count());
-			let start_local = usize::from(block_idx == 0);
-			for local in start_local..block.data {
-				let frame_byte = shard_idx * requested_shard_payload_size;
-				shard_idx += 1;
-				let bs_byte = frame_byte - (VIDEO_FRAME_HEADER_SIZE + 8);
-				if (bs_byte & 3) == 0 && bs_byte < payload_len {
-					let w = bs_byte >> 2;
-					if (start_bits[w >> 5] >> (w & 31)) & 1 != 0 {
-						shard_buf.shard_mut(local)[NV_PACKET_OFFSET + 9] |= 0x80;
-					}
-				}
-			}
-			block_start += block.shard_count();
-		}
 	}
 
 	if record_mode {
@@ -3161,6 +3242,7 @@ mod tests {
 				NV_VIDEO_PACKET_SIZE + 17, // unaligned payload stride (bs_byte & 3 != 0)
 				NV_VIDEO_PACKET_SIZE + 32,
 				NV_VIDEO_PACKET_SIZE + 64,
+				1392, // full-size UDP shard exercising AVX-512 copy + multi-shard bitmask
 			];
 			for layout in layouts {
 				for encrypt in [false, true] {
